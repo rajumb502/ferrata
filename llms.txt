@@ -1,0 +1,182 @@
+# Ferrata
+
+A production-grade framework for governing LLM tool calls.
+
+## What it is
+
+Ferrata sits between an LLM and its tools. It enforces governance — tenant
+isolation, semantic tool selection, argument validation, permissions, rate
+limiting, retries, budget enforcement, and compliance-grade audit logging —
+without requiring tool functions to know anything about governance.
+
+Tool functions are plain async Python. Ferrata wraps them.
+
+## Public API
+
+Two methods on ToolGateway:
+
+```python
+# Get semantically selected tools for this tenant and message
+# Returns list[ToolDefinition] — convert to your LLM's tool format
+tools = await gateway.get_tools(
+    tenant_id="biz_unit_a",
+    message="user's natural language message",
+    user_id="alice",           # optional
+    request_id="req-abc123",   # optional
+)
+
+# Execute a tool call from the LLM through the full governance pipeline
+result = await gateway.execute(
+    tenant_id="biz_unit_a",
+    tool_call=ToolCall(name="get_contract", args={"id": "CT-1234"}, id="call-1"),
+    message="user's natural language message",
+    tool_fn=get_contract,      # async Python function
+    user_id="alice",           # optional
+    request_id="req-abc123",   # optional
+    options=RequestOptions(
+        timeout=60.0,          # per-request timeout override
+        max_tools=5,           # per-request router cap
+        coerce=False,          # strict validation mode
+    ),
+)
+
+# Check the outcome
+result.succeeded              # True if tool executed and returned successfully
+result.normalised_result      # serialised tool output (str), ready for LLM
+result.was_truncated          # True if output was size-capped
+result.retry_count            # number of retries attempted
+result.escalated              # True if EscalationHandler was called
+result.pending_retry          # True if LLM should self-correct (VALIDATION_ERROR)
+result.final_result.status    # FunctionResultStatus enum value
+```
+
+## Pipeline (in order)
+
+Before tool execution:
+1. TenantIsolation — authenticates request, scopes tool set to tenant's permitted tools
+2. SemanticRouter — selects top-K most relevant tools by cosine similarity
+3. SchemaValidator — validates and coerces arguments against JSON Schema
+4. ExecutionSandbox — permission check, rate limit/time window policy, timeout setup
+5. UsageTracker — budget check (only plugin that can block on budget)
+6. AuditLogger — writes partial audit record to WAL (blocks if WAL write fails)
+
+After tool execution:
+6. RetryManager — classifies failure, applies retry policy, escalates if needed
+5. UsageTracker — emits OTel metrics and traces
+4. AuditLogger — updates WAL, emits OTel log
+
+## Key extension points (all optional)
+
+```python
+gateway = ToolGateway(
+    repository=...,              # TenantToolRepository — provides tenant-scoped tools
+    embedding_backend=...,       # EmbeddingBackend — text → vector
+    authenticator=...,           # RequestAuthenticator — validates tenant identity
+    permission_checker=...,      # PermissionChecker — can this user call this tool?
+    execution_policy=...,        # ExecutionPolicy — rate limits, time windows
+    retry_policy=...,            # RetryPolicy — when and how to retry failures
+    escalation_handler=...,      # EscalationHandler — called when retries exhausted
+    budget_provider=...,         # BudgetProvider — returns NONE/WARNING/CRITICAL
+    input_sanitizer=...,         # InputSanitizer — domain-specific threat detection
+    redaction_policy=...,        # RedactionPolicy — redacts sensitive fields before audit
+    wal=...,                     # AuditWAL — durable audit record store
+    custom_validators=[          # TypeValidator named pairs
+        ("name", ValidatorInstance()),
+    ],
+)
+```
+
+## LangChain integration
+
+Ferrata uses LangChain's tool_calls format natively. No conversion needed:
+
+```python
+from langchain_core.messages import ToolMessage
+
+for tc in ai_message.tool_calls:
+    result = await gateway.execute(
+        tenant_id=tenant_id,
+        tool_call=ToolCall(name=tc["name"], args=tc["args"], id=tc["id"]),
+        message=user_message,
+        tool_fn=TOOL_REGISTRY[tc["name"]],
+    )
+    messages.append(ToolMessage(
+        content=result.normalised_result or result.final_result.error_message,
+        tool_call_id=tc["id"],
+    ))
+```
+
+Works with any LangChain-supported LLM: OpenAI, Anthropic, Gemini, Mistral, Ollama.
+
+## Data shapes
+
+```python
+ToolCall(name: str, args: dict, id: str)
+
+RequestOptions(
+    timeout: float | None,
+    max_tools: int | None,
+    min_similarity: float | None,
+    top_p: float | None,
+    coerce: bool | None,
+    skip_policy: bool,
+    routing_context: str | None,
+)
+
+CallResult(
+    request_id: str,
+    final_result: FunctionResult | None,
+    normalised_result: str | None,
+    was_truncated: bool,
+    retry_count: int,
+    escalated: bool,
+    succeeded: bool,         # property
+    pending_retry: bool,
+)
+
+FunctionResult(
+    status: FunctionResultStatus,
+    latency_ms: float,
+    http_status_code: int | None,
+    retry_after: int | None,
+    error_message: str | None,
+    raw_result: dict | str | list | None,
+)
+
+FunctionResultStatus values:
+    SUCCESS, VALIDATION_ERROR, TIMEOUT_FERRATA, TIMEOUT_DOWNSTREAM,
+    HTTP_5XX, HTTP_429, HTTP_4XX, CONNECTION_ERROR,
+    PERMISSION_DENIED, POLICY_BLOCKED, TOOL_ERROR
+```
+
+## File layout
+
+```
+ferrata/
+  ferrata/
+    gateway.py               # ToolGateway
+    core/
+      enums.py               # all status and error enums
+      exceptions.py          # exception classes
+      models.py              # all dataclasses
+    plugins/
+      interfaces.py          # 16 abstract base classes
+      defaults.py            # reference implementations
+      tenant_isolation.py    # Plugin 1
+      semantic_router.py     # Plugin 2
+      schema_validator.py    # Plugin 3
+      execution_sandbox.py   # Plugin 4
+      retry_manager.py       # Plugin 5
+      usage_tracker.py       # Plugin 6
+      audit_logger.py        # Plugin 7
+  tests/                     # 480 tests, plain Python, no framework
+  examples/
+    fincorp_demo.py          # 3-tenant reference implementation
+    fincorp_langchain.py     # Ferrata + LangChain + Gemini agent loop
+```
+
+## Docs
+
+- docs/ferrata_core_data_models.md  — all data shapes with field-level docs
+- docs/ferrata_plugin_spec.md       — each plugin: purpose, config, flow, errors
+- docs/ferrata_infra_integration.md — deployment profiles, backends, LangChain examples
