@@ -1,0 +1,3201 @@
+# FERRATA
+## Plugin Technical Specification
+
+Version 0.2 · March 2026 · DRAFT
+Document 2 of 3 — Plugin Specifications
+
+---
+
+> This document specifies the precise technical design of each Ferrata plugin in pipeline
+> execution order. Data shapes introduced here are formally defined in the Core Data Models
+> spec (Document 1). Deployment patterns are covered in Document 3.
+>
+> Each section answers four questions:
+> - What does this plugin **read**?
+> - What does this plugin **write or produce**?
+> - What **interfaces** does it depend on?
+> - What are the **error states** and how is each handled?
+
+---
+
+## Terminology
+
+Terms used throughout this document. Written for a developer reading the Ferrata
+spec for the first time with no prior context.
+
+**Pipeline**
+The ordered sequence of plugins executed for every gateway call. Each plugin runs
+`before_call` in forward order (TenantIsolation → AuditLogger), then the tool
+executes, then each plugin runs `after_call` in reverse order
+(AuditLogger → TenantIsolation). Most `after_call` hooks are passthroughs.
+
+**Hook**
+The two methods every plugin implements: `before_call` (runs before tool execution)
+and `after_call` (runs after tool execution). A plugin with no meaningful work on
+one side implements a passthrough hook that returns its input unchanged.
+
+**Passthrough**
+A hook that returns its input unchanged — a deliberate no-op. Documented explicitly
+so implementers know the absence of logic is intentional, not an oversight.
+
+**CallContext**
+The shared mutable state object passed through the pipeline. Each plugin reads from
+it and writes to its designated fields. Field ownership is strictly enforced —
+see Document 1 Section 3 for the ownership table.
+
+**FunctionResult**
+The classified outcome of a single tool execution attempt. Produced once per attempt.
+RetryManager reads this to decide whether to retry. Contains status, HTTP code,
+latency, and the tool's return value on success.
+
+**PluginDecision**
+A structured record appended to `CallContext.plugin_decisions` by every plugin after
+every hook. Records what the plugin decided, why, and how long it took. The complete
+`plugin_decisions` list is the pipeline's execution trace — readable by AuditLogger
+and available in every `CallResult`.
+
+**Escalation**
+The deliberate handoff that occurs when RetryManager gives up on a tool call —
+either because the RetryPolicy returned `should_retry=False`, max attempts were
+exhausted, or a hard rule applied. `EscalationHandler.handle()` is called with the
+full failure context. Escalation is a side effect — the caller always receives a
+response regardless of what the handler does.
+
+**Hard Rule**
+A failure classification where `RetryPolicy` is never consulted — the outcome is
+always escalate immediately. Hard rules apply to: `PERMISSION_DENIED`, `POLICY_BLOCKED`,
+`HTTP_4XX`, `CONNECTION_ERROR`, and `TOOL_ERROR`. These represent permanent or
+governance failures where retrying would be wrong regardless of policy configuration.
+
+**AtomicCounter**
+A thread-safe and process-safe counter interface used by `ExecutionSandbox` for
+rate limiting. "Atomic" means increment and check happen as a single indivisible
+operation — no race condition between reading and writing the count. Required for
+correctness in multi-instance deployments. See Document 1 for the interface definition.
+
+**WAL (Write-Ahead Log)**
+A durable store that `AuditLogger` writes to before a tool executes. Guarantees
+that if a tool executed, an audit record exists — even if the process crashes
+immediately after execution. On restart, unshipped WAL entries are replayed to OTel.
+The WAL is the mechanism that makes Ferrata's audit claim compliance-grade.
+
+---
+
+## Plugin 1: TenantIsolation
+
+### 1.1 Purpose
+
+TenantIsolation is the gatekeeper at the front of the pipeline. It does two things and only two things:
+
+1. Confirms a `tenant_id` is present on the request.
+2. Scopes the visible tool set to only the tools that tenant is permitted to see.
+
+Everything downstream operates on the already-scoped tool set. No other plugin needs to think about tenant boundaries — TenantIsolation owns this concern completely and exclusively.
+
+### 1.2 Position in Pipeline
+
+```
+→ [TenantIsolation] → SemanticRouter → SchemaValidator → ExecutionSandbox
+                                                                ↓
+AuditLogger ← UsageTracker ← RetryManager ← [Tool executes]
+```
+
+TenantIsolation runs first, before any other plugin. This is a hard requirement — no other plugin should execute before tenant scope is established.
+
+### 1.3 What This Plugin Reads
+
+From the incoming request (before CallContext is fully assembled):
+
+| Field | Type | Required? | Notes |
+|---|---|---|---|
+| `tenant_id` | `str` | ✅ Yes — hard requirement | Absent → rejected before pipeline starts |
+| `user_id` | `str` | ? Optional | Passed through to CallContext. Not validated by TenantIsolation. |
+| `request_id` | `str` | ? Optional | Auto-generated by gateway if absent |
+| `headers` | `dict[str, str]` | ? Optional | Passed to RequestAuthenticator if configured |
+| `message` | `str` | ✅ Yes | The user's natural language message |
+| `options` | `dict` | ? Optional | Per-request overrides |
+
+### 1.4 What This Plugin Writes
+
+On success, TenantIsolation populates the following fields in CallContext:
+
+| Field | Type | Notes |
+|---|---|---|
+| `tenant_id` | `str` | Copied from request. Immutable from this point. |
+| `user_id` | `str \| None` | Copied from request. Immutable from this point. |
+| `request_id` | `str` | Copied or auto-generated. Immutable from this point. |
+| `all_tenant_tools` | `list[ToolDefinition]` | Complete list of tools this tenant is permitted to see. Set once here, never modified. |
+| `plugin_decisions` | `list[PluginDecision]` | TenantIsolation appends its decision record (see 1.8). |
+
+`all_tenant_tools` is the once-set pipeline field that SemanticRouter reads and narrows. It is never modified after TenantIsolation sets it.
+
+### 1.5 Interfaces
+
+#### 1.5.1 RequestAuthenticator (Optional)
+
+```python
+class RequestAuthenticator(ABC):
+    @abstractmethod
+    async def authenticate(
+        self,
+        tenant_id: str,
+        headers: dict[str, str]
+    ) -> bool:
+        """
+        Return True if the request is authenticated.
+        Return False to reject with 401 before pipeline executes.
+        
+        This method must not throw an exception for auth failures —
+        return False instead. Only throw an exception for unexpected infrastructure
+        failures (e.g. auth service unreachable).
+        """
+        ...
+```
+
+**Reference implementations:**
+- `NoAuthenticator` — always returns `True`. Default. Tenant ID trusted as-is.
+- `JWTAuthenticator` — validates Bearer token in Authorization header. Checks that the `tenant_id` claim in the token matches the `tenant_id` on the request.
+- `APIKeyAuthenticator` — validates API key in `X-API-Key` header maps to the claimed `tenant_id` via a configurable lookup.
+
+**Important:** If `RequestAuthenticator` is not configured, `tenant_id` is trusted as-is. This must be explicitly documented in the gateway configuration — it is a conscious choice, not a default that silently skips security.
+
+#### 1.5.2 TenantToolRepository
+
+```python
+class TenantToolRepository(ABC):
+    @abstractmethod
+    async def get_tools_for_tenant(
+        self,
+        tenant_id: str
+    ) -> list[ToolDefinition]:
+        """
+        Return all tools this tenant is permitted to see.
+        Returns empty list if tenant exists but has no tools.
+        Returns empty list if tenant_id is unknown.
+        
+        Never throws an exception for unknown tenant — empty list is correct behaviour.
+        Only throws an exception for infrastructure failures.
+        """
+        ...
+```
+
+**Reference implementations:**
+- `SQLiteTenantToolRepository` — default, reads from local SQLite DB.
+- `PostgresTenantToolRepository` — for multi-instance production.
+- `InMemoryTenantToolRepository` — for development and testing. Tools registered in code.
+- `FileTenantToolRepository` — reads tenant-tool mappings from a YAML or JSON file. Watches file for changes and reloads without restart — consistent with the config file tool registration tier. Supports wildcard `"*"` to grant a tenant access to all registered tools. Ideal for GitOps workflows where tenant permissions are version-controlled alongside tool definitions.
+
+Example `ferrata_tenants.yaml`:
+```yaml
+tenants:
+  biz_unit_a:
+    tools: [get_contract, get_compliance_status, get_counterparty]
+  biz_unit_b:
+    tools: [get_market_data, get_portfolio]
+  internal_ops:
+    tools: ["*"]    # all registered tools
+```
+
+**Note:** TenantToolRepository is backed by the Tool Registry. It is not a separate storage layer — it is a query interface over the same `TenantToolAccess` join table. The distinction is that Tool Registry owns writes; TenantToolRepository owns reads for the pipeline.
+
+### 1.6 Configuration
+
+```python
+TenantIsolation(
+    repository=SQLiteTenantToolRepository(),  # required
+    authenticator=NoAuthenticator(),           # optional, default: NoAuthenticator
+    cache_ttl_seconds=300,                     # tool list cache TTL, default: 300
+    default_tenant_id=None,                    # for single-tenant deployments
+)
+```
+
+**`default_tenant_id`:** If set, requests without a `tenant_id` use this value instead of being rejected. Intended for single-tenant deployments only. When set, the mandatory `tenant_id` requirement is relaxed — but this must be explicitly configured, not inferred.
+
+### 1.7 Execution Flow
+
+```
+1. Read tenant_id from request
+   → if absent AND default_tenant_id configured → use default_tenant_id
+   → if absent AND no default → REJECT (IsolationError.MISSING_TENANT_ID)
+
+2. If RequestAuthenticator configured:
+   → call authenticator.authenticate(tenant_id, headers)
+   → if False → REJECT (IsolationError.AUTHENTICATION_FAILED)
+   → if throws infrastructure exception → REJECT (IsolationError.AUTH_SERVICE_UNAVAILABLE)
+
+3. Call repository.get_tools_for_tenant(tenant_id)
+   → if throws infrastructure exception → REJECT (IsolationError.REPOSITORY_UNAVAILABLE)
+   → if returns empty list → continue (not an error — downstream handles empty tool set)
+
+4. Populate CallContext:
+   → set immutable fields: tenant_id, user_id, request_id
+   → set all_tenant_tools from repository result
+   → append PluginDecision to plugin_decisions
+
+5. Return populated CallContext to pipeline
+```
+
+### 1.8 PluginDecision Record
+
+TenantIsolation appends one `PluginDecision` record to `CallContext.plugin_decisions`:
+
+```python
+PluginDecision(
+    plugin_name="TenantIsolation",
+    action="SCOPED",               # or "REJECTED"
+    detail="12 tools scoped for tenant biz_unit_a",
+    timestamp=datetime.utcnow(),
+    latency_ms=4.2
+)
+```
+
+| `action` value | Meaning |
+|---|---|
+| `SCOPED` | Pipeline continues. `all_tenant_tools` populated. |
+| `REJECTED` | Pipeline stopped. Reason in `detail`. |
+
+### 1.9 Error States
+
+| Error | Cause | Pipeline Behaviour | HTTP Analogue |
+|---|---|---|---|
+| `MISSING_TENANT_ID` | No `tenant_id` on request, no default configured | Reject before pipeline starts. Return structured error to caller. | 400 Bad Request |
+| `AUTHENTICATION_FAILED` | `RequestAuthenticator.authenticate()` returned `False` | Reject before pipeline starts. Do not reveal whether tenant exists. | 401 Unauthorized |
+| `AUTH_SERVICE_UNAVAILABLE` | `RequestAuthenticator.authenticate()` raised infrastructure exception | Reject. Log infrastructure error. | 503 Service Unavailable |
+| `REPOSITORY_UNAVAILABLE` | `TenantToolRepository.get_tools_for_tenant()` raised infrastructure exception | Reject. Log infrastructure error. | 503 Service Unavailable |
+| `EMPTY_TOOL_SET` | Repository returned empty list | **Not an error.** Pipeline continues. SemanticRouter will return empty selection. RetryManager will not retry. Caller receives structured empty result. | 200 with empty tools |
+
+**Important on `EMPTY_TOOL_SET`:** Ferrata deliberately does not distinguish between "unknown tenant" and "tenant with no tools." Both return an empty tool set. This is a security property — it prevents tenant enumeration. An attacker cannot use Ferrata to discover whether a `tenant_id` exists.
+
+### 1.10 Caching
+
+`all_tenant_tools` is cached per `tenant_id` with configurable TTL (default: 300 seconds). Cache key: `ferrata:tenant_tools:{tenant_id}`.
+
+Cache behaviour:
+- **Cache hit** — return cached tool list. Do not call repository.
+- **Cache miss** — call repository, cache result, return result.
+- **Empty list is cached** — avoids repeated repository calls for tenants with no tools.
+- **Cache invalidation** — on any tool registration or deactivation via Admin API, the affected tenant's cache entry is invalidated immediately.
+
+Cache backend is the same pluggable cache backend used by the Tool Registry — not a separate cache. Configured once at gateway level.
+
+### 1.11 after_call Hook
+
+TenantIsolation's `after_call` hook is a passthrough — it returns the result unchanged. All TenantIsolation work happens in `before_call`.
+
+### 1.12 What TenantIsolation Does NOT Do
+
+Explicitly out of scope for this plugin:
+
+- **Does not validate that `tenant_id` is a legitimate, provisioned tenant.** Empty tool set is the correct signal for unknown tenants.
+- **Does not perform RBAC or ABAC.** Tool-level permission checks happen in ExecutionSandbox via PermissionChecker.
+- **Does not authenticate the user** (`user_id`). Only authenticates the tenant.
+- **Does not enforce tool-level permissions within a tenant.** It scopes to the tenant's tool set — what a specific user within that tenant can call is ExecutionSandbox's concern.
+- **Does not manage tenant provisioning.** That is an Admin API concern.
+
+### 1.13 Data Shapes Introduced
+
+The following shapes are first used by TenantIsolation and need to be defined in the Core Data Models spec (Document 1):
+
+```python
+# Introduced here — needs formal definition in Document 1
+ToolDefinition      # name, description, json_schema, owner, tags, version,
+                    # timeout_override, execution_schedule, downstream_rate_limit
+                    # (all fields TenantIsolation reads and passes to SemanticRouter)
+
+IsolationError      # enum: MISSING_TENANT_ID, AUTHENTICATION_FAILED,
+                    # AUTH_SERVICE_UNAVAILABLE, REPOSITORY_UNAVAILABLE
+
+PluginDecision      # plugin_name, action, detail, timestamp, latency_ms
+                    # (first plugin to append to this list)
+
+CallContext         # tenant_id, user_id, request_id, message, options,
+                    # all_tenant_tools, plugin_decisions
+                    # (first plugin to populate this)
+```
+
+---
+
+*TenantIsolation spec complete. Next: SemanticRouter.*
+
+---
+
+## Plugin 2: SemanticRouter
+
+### 2.1 Purpose
+
+SemanticRouter answers one question per call: *which tools from this tenant's permitted set are most relevant for this user's intent right now?*
+
+It narrows `all_tenant_tools` (set by TenantIsolation) down to `selected_tools` — the ranked, filtered subset that gets sent to the LLM. Everything downstream operates on `selected_tools` only.
+
+It is called once per pipeline step. Multi-step orchestration, planning, and cross-step tool selection are the responsibility of LangChain, LangGraph, or the host application.
+
+### 2.2 Position in Pipeline
+
+```
+TenantIsolation → [SemanticRouter] → SchemaValidator → ExecutionSandbox
+                                                              ↓
+             AuditLogger ← UsageTracker ← RetryManager ← [Tool executes]
+```
+
+SemanticRouter always runs after TenantIsolation (which sets `all_tenant_tools`) and before SchemaValidator (which validates the arguments for the tool the LLM selected).
+
+### 2.3 What This Plugin Reads
+
+From `CallContext`:
+
+| Field | Type | Set By | Notes |
+|---|---|---|---|
+| `all_tenant_tools` | `list[ToolDefinition]` | TenantIsolation | The full scoped tool set for this tenant. SemanticRouter reads this and never modifies it. |
+| `message` | `str` | Gateway (immutable) | The user's natural language message. Used as the query for similarity search. |
+| `options.max_tools` | `int` | Caller (optional) | Per-request override for top-K cap. Default: gateway-level `max_tools` config. |
+| `options.min_similarity` | `float` | Caller (optional) | Per-request override for similarity threshold. Default: gateway-level config. |
+| `options.always_include_top` | `int` | Caller (optional) | Per-request override for safety net. Default: gateway-level config. |
+
+### 2.4 What This Plugin Writes
+
+On success, SemanticRouter populates the following fields in `CallContext`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `selected_tools` | `list[RankedTool]` | Ordered by descending similarity score. Once set, never modified by any downstream plugin. |
+| `plugin_decisions` | `list[PluginDecision]` | Appends one decision record (see 2.9). |
+
+`selected_tools` is a list of `RankedTool` — not raw `ToolDefinition`. It carries the similarity score alongside the tool definition so downstream plugins and the audit log can see why each tool was selected.
+
+```python
+RankedTool(
+    tool: ToolDefinition,
+    similarity_score: float,   # 0.0 to 1.0
+    rank: int                  # 1-based, 1 = most relevant
+)
+```
+
+### 2.5 Interfaces
+
+#### 2.5.1 EmbeddingBackend
+
+**Note:** `EmbeddingBackend` is configured at gateway level — not on SemanticRouter directly.
+It is shared by two components:
+- **Tool Registry** (write path) — embeds tool descriptions at registration time
+- **SemanticRouter** (read path) — embeds the user message / routing_context at query time
+
+This single configuration point ensures both components always use the same embedding model,
+making similarity scores comparable. The model mismatch check at gateway startup validates
+this guarantee.
+
+```python
+class EmbeddingBackend(ABC):
+    @abstractmethod
+    async def embed(self, text: str) -> list[float]:
+        """
+        Return embedding vector for the given text.
+        Used by Tool Registry for tool descriptions at registration time.
+        Used by SemanticRouter for user message / routing_context at query time.
+        Never called for tool descriptions at query time or cold start —
+        those are pre-computed and cached.
+
+        Throws an exception on infrastructure failure.
+        """
+        ...
+
+    @property
+    @abstractmethod
+    def model_id(self) -> str:
+        """
+        Unique identifier for this embedding model.
+        Used to detect mismatches between tool embeddings
+        and query embeddings at gateway startup.
+        """
+        ...
+```
+
+**Reference implementations:**
+- `OpenAIEmbedder(model="text-embedding-3-small")` — calls OpenAI embeddings API.
+- `CohereEmbedder(model="embed-english-v3.0")` — calls Cohere embeddings API.
+- `LocalEmbedder(model="all-MiniLM-L6-v2")` — uses sentence-transformers, no API call, no cost. Default for zero-infrastructure deployments.
+
+**Model mismatch check:** At gateway startup, Ferrata reads the `model_id` of the configured `EmbeddingBackend` and compares it to the `model_id` stored alongside tool embeddings in the registry. If they differ, gateway startup throws an exception with a clear message:
+
+```
+ConfigurationError: Embedding model mismatch.
+  Tools embedded with: text-embedding-3-small
+  Gateway configured with: all-MiniLM-L6-v2
+  Run: ferrata embed --config ferrata_tools.yaml --force
+  to re-embed all tools with the new model before restarting.
+```
+
+#### 2.5.2 EmbeddingCache
+
+```python
+class EmbeddingCache(ABC):
+    @abstractmethod
+    async def get(self, tool_id: str, version: int) -> list[float] | None:
+        """
+        Return cached embedding for this tool version.
+        Return None on cache miss.
+        Never throws an exception — cache miss is always acceptable.
+        """
+        ...
+
+    @abstractmethod
+    async def set(
+        self,
+        tool_id: str,
+        version: int,
+        embedding: list[float]
+    ) -> None:
+        """
+        Store embedding. Fire and forget — failures logged but not raised.
+        """
+        ...
+
+    @abstractmethod
+    async def get_version_hash(self) -> str | None:
+        """
+        Return hash representing current state of all tool embeddings.
+        Used for staleness check on cold start before loading snapshot.
+        Return None if no hash stored.
+        """
+        ...
+```
+
+**Reference implementations:**
+- `InMemoryEmbeddingCache` — process-local, lost on restart. Default for dev.
+- `RedisEmbeddingCache` — shared across instances.
+- `UpstashEmbeddingCache` — HTTP-based Redis (no persistent TCP connection required). Recommended for serverless deployments where connection pooling is impractical. Standard `RedisEmbeddingCache` preferred for persistent server deployments due to lower latency.
+- `LocalFileEmbeddingCache` — persists to local filesystem. Suitable for single-instance.
+
+#### 2.5.3 SnapshotBackend (for serverless cold start)
+
+```python
+class SnapshotBackend(ABC):
+    @abstractmethod
+    async def load(self) -> EmbeddingSnapshot | None:
+        """
+        Download embedding snapshot from object storage.
+        Return None if no snapshot exists.
+        Throws an exception on infrastructure failure.
+        """
+        ...
+
+    @abstractmethod
+    async def save(self, snapshot: EmbeddingSnapshot) -> None:
+        """
+        Serialise and upload current embeddings to object storage.
+        Called automatically after any tool registration change.
+        Throws an exception on infrastructure failure.
+        """
+        ...
+```
+
+```python
+EmbeddingSnapshot(
+    embeddings: dict[str, list[float]],  # tool_id → embedding vector
+    version_hash: str,                    # hash of all tool versions
+    model_id: str,                        # embedding model used
+    created_at: datetime
+)
+```
+
+**Reference implementations:**
+- `S3SnapshotBackend` — AWS S3.
+- `GCSSnapshotBackend` — GCP Cloud Storage.
+- `AzureBlobSnapshotBackend` — Azure Blob Storage.
+- `MinIOSnapshotBackend` — self-hosted S3-compatible.
+- `CloudflareR2SnapshotBackend` — Cloudflare R2.
+- `LocalFileSnapshotBackend` — local filesystem. Default for dev/single instance.
+
+#### 2.5.4 VectorStoreBackend (for large tool sets, 100+ tools)
+
+```python
+class VectorStoreBackend(ABC):
+    @abstractmethod
+    async def query(
+        self,
+        query_embedding: list[float],
+        top_k: int,
+        tenant_id: str
+    ) -> list[VectorSearchResult]:
+        """
+        Return top_k most similar tools for this tenant.
+        ANN search — does not load all embeddings into memory.
+        """
+        ...
+
+    @abstractmethod
+    async def upsert(
+        self,
+        tool_id: str,
+        version: int,
+        embedding: list[float],
+        metadata: dict
+    ) -> None:
+        """
+        Insert or update tool embedding in vector store.
+        Called at tool registration time only.
+        """
+        ...
+```
+
+```python
+VectorSearchResult(
+    tool_id: str,
+    similarity_score: float,
+    metadata: dict   # name, description, tags — avoids second DB lookup
+)
+```
+
+**Reference implementations:** `PgvectorBackend`, `QdrantBackend`, `PineconeBackend`, `ChromaBackend`.
+
+**Note:** VectorStoreBackend is only needed for 100+ tool deployments. For smaller tool sets, SemanticRouter loads all tenant tool embeddings into memory and computes cosine similarity directly — no vector store needed.
+
+### 2.6 Configuration
+
+```python
+SemanticRouter(
+    embedding_backend=LocalEmbedder(),        # required
+    cache=InMemoryEmbeddingCache(),            # optional, default: InMemory
+    snapshot_backend=None,                     # optional, for serverless deployments
+    vector_store=None,                         # optional, for 100+ tool deployments
+    max_tools=15,                              # default top-K cap — hard ceiling always applied
+    min_similarity=0.0,                        # default similarity threshold floor
+    always_include_top=3,                      # safety net — always include top N regardless
+    top_p=None,                                # optional nucleus selection threshold (0.0, 1.0]
+                                               # if set: normalise scores to sum to 1.0,
+                                               # select smallest set whose cumulative score > top_p
+                                               # then cap at max_tools
+                                               # if None: straight top-K by score (default)
+)
+```
+
+### 2.7 Execution Flow
+
+```
+1. Read all_tenant_tools from CallContext
+   → if empty list → write selected_tools=[], append PluginDecision(EMPTY), return
+
+2. Resolve effective config:
+   → max_tools = options.max_tools ?? gateway config max_tools
+   → min_similarity = options.min_similarity ?? gateway config min_similarity
+   → always_include_top = options.always_include_top ?? gateway config always_include_top
+
+3. Determine embedding query:
+   → query = ctx.routing_context ?? ctx.message
+   → routing_context is preferred when present — it is a distilled statement of
+     current intent (~200 chars) rather than the raw user message
+   → message is used as fallback — suitable for single-turn or intent-clear messages
+   → call embedding_backend.embed(query)
+   → if throws exception → FAIL (RouterError.EMBEDDING_FAILED)
+
+4. Retrieve tool embeddings:
+   → if vector_store configured AND len(all_tenant_tools) >= 100:
+       → call vector_store.query(query_embedding, top_k=max_tools, tenant_id)
+       → skip steps 5-6, go directly to step 7
+   → else:
+       → for each tool in all_tenant_tools:
+           → check cache.get(tool_id, version)
+           → on cache miss: retrieve from DB, call cache.set() (fire and forget)
+       → compute cosine similarity: query_embedding · tool_embedding
+
+5. Rank all tools by similarity score descending
+
+6. Apply filters:
+   → separate top always_include_top tools (safety net — always included regardless)
+   → from remaining tools, exclude any with similarity_score < min_similarity
+   → if top_p configured:
+       → normalise remaining scores to sum to 1.0 (treat as probability distribution)
+       → select smallest set whose cumulative score exceeds top_p
+       → this is nucleus selection — fewer tools when routing is confident,
+         more tools when scores are clustered and routing is uncertain
+   → combine: safety net tools + selected remaining tools
+   → cap total at max_tools (hard ceiling — always applied regardless of top_p)
+
+7. Populate CallContext:
+   → set selected_tools = list of RankedTool, ordered by rank
+   → append PluginDecision to plugin_decisions
+
+8. Return CallContext
+```
+
+### 2.8 Similarity Computation
+
+For deployments not using a vector store, SemanticRouter computes cosine similarity directly:
+
+```
+cosine_similarity(a, b) = (a · b) / (||a|| × ||b||)
+```
+
+Result is always in range [-1.0, 1.0]. In practice, for text embeddings from models like OpenAI or sentence-transformers, results are in [0.0, 1.0] — negative similarity is theoretically possible but rare with these models.
+
+Vectors are L2-normalised at storage time (during tool registration) so the dot product is equivalent to cosine similarity at query time — avoids recomputing norms on every request.
+
+### 2.9 PluginDecision Record
+
+SemanticRouter appends one `PluginDecision` to `CallContext.plugin_decisions`:
+
+```python
+PluginDecision(
+    plugin_name="SemanticRouter",
+    action="SELECTED",       # or "EMPTY" or "FAILED"
+    detail="Selected 8 of 40 tools. Top: get_contract (0.91), get_compliance_status (0.87), ...",
+    timestamp=datetime.utcnow(),
+    latency_ms=12.4
+)
+```
+
+| `action` value | Meaning |
+|---|---|
+| `SELECTED` | Pipeline continues. `selected_tools` populated. |
+| `EMPTY` | `all_tenant_tools` was empty. Pipeline continues. Downstream receives empty tool set. |
+| `FAILED` | Embedding call threw an exception. Pipeline stopped. |
+
+### 2.10 Error States
+
+| Error | Cause | Pipeline Behaviour |
+|---|---|---|
+| `EMBEDDING_FAILED` | `EmbeddingBackend.embed()` threw an exception | Stop pipeline. Return structured error to caller. Log with full context. |
+| `CACHE_UNAVAILABLE` | Cache backend threw an exception during read | **Non-fatal.** Log warning. Fall through to DB retrieval. Pipeline continues. Cache failures must never stop a request. |
+| `SNAPSHOT_LOAD_FAILED` | `SnapshotBackend.load()` threw an exception on cold start | **Non-fatal.** Log warning. Fall through to DB retrieval. Cold start will be slower but correct. |
+| `VECTOR_STORE_UNAVAILABLE` | `VectorStoreBackend.query()` threw an exception | **Fatal if vector store is the only retrieval path.** Fall back to in-memory computation if `all_tenant_tools` is available. If neither available — stop pipeline. |
+
+**Key design decision on cache/snapshot failures:** Cache and snapshot failures are always non-fatal. They represent a performance degradation (slower retrieval) not a correctness problem. A request that hits a cache failure should be slower, not broken.
+
+### 2.11 Cold Start Behaviour (Serverless)
+
+On cold start with `SnapshotBackend` configured:
+
+```
+1. Check version hash in shared cache backend
+   → get_version_hash() from EmbeddingCache
+
+2. Check if /tmp snapshot exists from previous warm invocation
+   → if exists: read version hash from snapshot metadata
+   → if snapshot hash == cache hash → load from /tmp (fastest)
+   → if hashes differ → snapshot is stale, discard
+
+3. If no valid /tmp snapshot:
+   → call SnapshotBackend.load()
+   → write to /tmp for subsequent warm invocations
+   → validate model_id in snapshot matches configured EmbeddingBackend.model_id
+   → if mismatch → discard snapshot, fall back to DB retrieval
+
+4. If snapshot stale or unavailable — fall back to DB:
+   → fetch pre-computed embeddings from DB (already stored at registration time)
+   → NEVER call EmbeddingBackend.embed() for tool descriptions at this stage
+   → load embeddings into memory
+   → asynchronously upload fresh snapshot to object storage
+   → asynchronously update version hash in shared cache
+
+5. Populate in-process EmbeddingCache from loaded snapshot or DB fetch
+```
+
+**Critical:** The embedding API is never called at cold start or query time — only at
+tool registration time. Lambda instances never compute embeddings. Re-embedding at cold
+start would cause all simultaneously cold-starting instances to hammer the embedding API
+during peak traffic — a serious production failure mode.
+
+Target cold start overhead: 15-55ms depending on tool count and object storage latency.
+
+### 2.11a Embedding Triggers and Per-Tool Hash
+
+Embeddings are computed at registration time only — never at query time or cold start.
+Three triggers cause embedding computation:
+
+**Automatic — config file load/reload:**
+When Ferrata loads or reloads `ferrata_tools.yaml`, it computes a per-tool hash for
+each tool from `name + description + str(sorted(tags))` and compares against the stored
+hash. Only tools whose hash has changed are re-embedded — one embedding API call per
+changed tool, not per file reload.
+
+**Automatic — code-first decorator:**
+At gateway startup, tools registered via `@ferrata_tool` are checked the same way.
+Missing or stale embeddings are computed automatically before the gateway opens for
+requests.
+
+**Explicit — `ferrata embed` CLI:**
+For explicit control, CI/CD pipelines, and model migration:
+
+```bash
+# Validate all embeddings are current — exit non-zero if any stale (for CI/CD)
+ferrata embed --config ferrata_tools.yaml --check
+
+# Re-embed all tools regardless of per-tool hash (for embedding model migration)
+ferrata embed --config ferrata_tools.yaml --force
+
+# Force snapshot upload after embedding (pre-warm Lambda before deploy)
+ferrata embed --config ferrata_tools.yaml --snapshot
+
+# All three together — full pre-deployment validation
+ferrata embed --config ferrata_tools.yaml --check --snapshot
+```
+
+**Per-tool hash computation:**
+```python
+tool_hash = sha256(tool.name + tool.description + str(sorted(tool.tags))).hexdigest()
+```
+
+Fields included: `name`, `description`, `tags` — the fields that affect semantic meaning.
+Fields excluded: `owner`, `timeout_override`, `max_input_size_kb`, `downstream_rate_limit`
+— administrative fields that do not affect the embedding.
+
+**Snapshot version hash** is a composite of all per-tool hashes — computed deterministically:
+```python
+snapshot_version_hash = sha256(
+    "".join(sorted([f"{tool_id}:{tool_hash}" for tool_id, tool_hash in all_hashes.items()]))
+).hexdigest()
+```
+
+This composite hash is stored in the shared cache and compared on cold start.
+A change to any single tool changes the composite — triggering a snapshot refresh.
+
+
+
+SemanticRouter's `after_call` hook is a passthrough — it returns the result unchanged. All SemanticRouter work happens in `before_call`.
+
+### 2.13 What SemanticRouter Does NOT Do
+
+- **Does not make LLM API calls.** It embeds the user message and computes similarity — it does not ask the LLM which tools to use.
+- **Does not perform multi-step tool planning.** One call, one ranking. Orchestration is the host application's concern.
+- **Does not validate tool arguments.** SchemaValidator owns that.
+- **Does not enforce permissions.** TenantIsolation scoped the tool set. ExecutionSandbox enforces per-call permissions.
+- **Does not modify `all_tenant_tools`.** It reads that field and writes `selected_tools`. The full tenant tool set is always preserved in CallContext.
+
+### 2.14 Data Shapes Introduced
+
+New shapes introduced by SemanticRouter for Document 1:
+
+```python
+RankedTool(
+    tool: ToolDefinition,
+    similarity_score: float,
+    rank: int
+)
+
+EmbeddingSnapshot(
+    embeddings: dict[str, list[float]],
+    version_hash: str,
+    model_id: str,
+    created_at: datetime
+)
+
+VectorSearchResult(
+    tool_id: str,
+    similarity_score: float,
+    metadata: dict
+)
+
+RouterError  # enum: EMBEDDING_FAILED, VECTOR_STORE_UNAVAILABLE
+```
+
+Additions to `CallContext` (Document 1):
+```python
+selected_tools: list[RankedTool]   # set once by SemanticRouter
+```
+
+---
+
+*SemanticRouter spec complete. Next: SchemaValidator.*
+
+---
+
+## Plugin 3: SchemaValidator
+
+### 3.1 Purpose
+
+SchemaValidator intercepts the tool call the LLM has decided to make and answers two questions before anything executes:
+
+1. **Are the arguments valid?** — do they conform to the tool's declared JSON Schema?
+2. **Can they be made valid?** — if not, can any arguments be unambiguously coerced into the correct type?
+
+If arguments are valid (or made valid through coercion), the pipeline continues. If not, a structured, human-readable error is returned to the LLM as a tool result — giving it the information to self-correct and retry.
+
+SchemaValidator also runs on the **output side** — validating and size-limiting what the tool returns before it goes back to the LLM.
+
+### 3.2 Position in Pipeline
+
+```
+TenantIsolation → SemanticRouter → [SchemaValidator] → ExecutionSandbox
+                                                              ↓
+             AuditLogger ← UsageTracker ← RetryManager ← [Tool executes]
+                                                              ↑
+                                                    [SchemaValidator after_call]
+```
+
+SchemaValidator is the only plugin with meaningful work on **both** hooks:
+- `before_call` — validates and coerces inbound arguments
+- `after_call` — validates and size-limits outbound tool results
+
+### 3.3 What This Plugin Reads
+
+#### before_call
+
+From `CallContext`:
+
+| Field | Type | Set By | Notes |
+|---|---|---|---|
+| `tool_call` | `ToolCall` | Gateway (immutable) | The LLM's tool call — name, args, id |
+| `selected_tools` | `list[RankedTool]` | SemanticRouter | Used to look up the tool's declared JSON Schema |
+| `options.coerce` | `bool` | Caller (optional) | Per-request coercion toggle. Default: `True` |
+| `options.strict_output` | `bool` | Caller (optional) | Per-request output validation toggle. Default: `False` |
+
+#### after_call
+
+From `CallResult`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `raw_result` | `dict \| str \| list \| ToolResult` | What the tool function returned |
+| `tool_call` | `ToolCall` | Original tool call — used to look up output schema if declared |
+
+### 3.4 What This Plugin Writes
+
+#### before_call — on success
+
+| Field | Type | Written To | Notes |
+|---|---|---|---|
+| `raw_arguments` | `dict` | `CallContext` (once-set) | Original arguments exactly as received from LLM. Never modified. |
+| `coerced_arguments` | `dict` | `CallContext` (once-set) | Arguments after coercion. Identical to `raw_arguments` if no coercion needed. |
+| `validation_errors` | `list[str]` | `CallContext` (once-set) | Empty list on success. |
+| `plugin_decisions` | `list[PluginDecision]` | `CallContext` (append-only) | Appends one decision record. |
+
+#### after_call — on success
+
+| Field | Type | Written To | Notes |
+|---|---|---|---|
+| `normalised_result` | `str` | `CallResult` | Tool result serialised to string, size-limited, ready for LLM consumption. |
+| `was_truncated` | `bool` | `CallResult` | True if result exceeded size limit and was truncated. |
+| `plugin_decisions` | `list[PluginDecision]` | `CallContext` (append-only) | Appends second decision record for output validation. |
+
+### 3.5 Coercion Philosophy
+
+> *Be Python, not JavaScript. Coerce only what is provably unambiguous. Fail everything else with a helpful, structured error message the model can use to self-correct.*
+
+**Coerce:**
+- `"true"` / `"false"` / `"1"` / `"0"` → `bool` when schema declares `boolean`
+- `"42"` / `"3.14"` → `int` / `float` when schema declares `number`
+- `" value "` → `"value"` whitespace stripped for `string` fields
+
+**Never coerce:**
+- Ambiguous dates — `"01/02/2024"` could be Jan 2 or Feb 1. Fail with error.
+- Null or empty string for required fields — fail with error.
+- One object type to another — dict to list, list to dict. Fail with error.
+- Any coercion when `coerce=False` — strict mode, fail immediately on any type mismatch.
+
+### 3.6 Interfaces
+
+#### 3.6.1 TypeValidator
+
+```python
+class TypeValidator(ABC):
+    @abstractmethod
+    def can_handle(self, field_schema: dict) -> bool:
+        """
+        Return True if this validator handles the given field schema.
+        Called once per field during validation setup.
+        """
+        ...
+
+    @abstractmethod
+    def validate(self, value: Any) -> tuple[bool, list[str]]:
+        """
+        Return (is_valid, error_messages).
+        is_valid=True and empty errors: value accepted as-is.
+        is_valid=False: errors passed to LLM for self-correction.
+        """
+        ...
+
+    @abstractmethod
+    def transform(self, value: Any) -> Any:
+        """
+        Return transformed value.
+        Only called if validate() returned True.
+        Return value unchanged if no transformation needed.
+        """
+        ...
+```
+
+**Built-in TypeValidators shipped by Ferrata:**
+
+| Validator | Handles | Behaviour |
+|---|---|---|
+| `ISO8601DateValidator` | `{"type": "string", "format": "date"}` | Accepts ISO 8601 dates. Rejects ambiguous formats with explanation. |
+| `UnixTimestampValidator` | `{"type": "integer", "x-ferrata-validator": "unix_timestamp"}` | Validates Unix timestamp range. Rejects negative or far-future values. |
+| `USDateValidator` | `{"x-ferrata-validator": "us_date"}` | Accepts MM/DD/YYYY. Transforms to ISO 8601. |
+| `EUDateValidator` | `{"x-ferrata-validator": "eu_date"}` | Accepts DD/MM/YYYY. Transforms to ISO 8601. |
+| `BooleanCoercionValidator` | `{"type": "boolean"}` | Coerces string booleans. Rejects non-boolean values. |
+| `NullRejectionValidator` | Any required field | Rejects null, empty string, whitespace-only strings. |
+
+Tool schema references a validator by name:
+```json
+{
+  "properties": {
+    "start_date": {
+      "type": "string",
+      "x-ferrata-validator": "us_date"
+    }
+  }
+}
+```
+
+Client registers custom validators at gateway initialisation as **named pairs**:
+```python
+gateway = ToolGateway(
+    custom_validators=[
+        ("sap_date",    SAPDateValidator()),
+        ("iban",        IBANValidator()),
+        ("nhs_number",  NHSNumberValidator()),
+    ]
+)
+```
+
+Built-in validators have reserved names: `iso8601_date`, `unix_timestamp`, `us_date`,
+`eu_date`, `boolean`, `null_rejection`. Tool schemas may reference these by name
+via `x-ferrata-validator` just like custom validators.
+
+**Validator resolution order — three levels:**
+
+**Level 1 — Explicit name (`x-ferrata-validator`):**
+Highest priority. Ferrata looks up the validator registered with that name.
+If no validator is registered with that name, `ConfigurationError.VALIDATOR_NOT_FOUND`
+is thrown at **gateway startup** — not at request time. Misconfiguration is caught
+immediately, never silently in production.
+Once a field declares `x-ferrata-validator`, `can_handle()` is never called for that field.
+
+**Level 2 — Automatic matching (`can_handle()`):**
+If no `x-ferrata-validator` declared, Ferrata calls `can_handle(field_schema)` on each
+registered validator. If exactly one returns `True` — use it.
+If two or more return `True` — throw `AmbiguousTypeValidatorException` at gateway startup:
+
+```
+AmbiguousTypeValidatorException:
+  Field 'start_date' in tool 'get_contract' matched multiple validators:
+    - IBANValidator (can_handle returned True)
+    - EUBankValidator (can_handle returned True)
+
+  Resolve by declaring x-ferrata-validator explicitly in the tool schema:
+    "x-ferrata-validator": "iban"
+```
+
+**Level 3 — Built-in type coercion:**
+No validator matched. Apply Ferrata's built-in coercion based on JSON Schema `type` field only.
+
+#### 3.6.2 No External Interface Dependencies
+
+SchemaValidator is **stateless**. It has no external backend dependencies — no DB, no cache, no API calls. Validation is pure computation against the tool's JSON Schema already present in `CallContext.selected_tools`.
+
+This is why SchemaValidator is one of the two fully stateless plugins — it works identically in single-instance, multi-instance, and serverless deployments with no configuration differences.
+
+### 3.7 Configuration
+
+```python
+SchemaValidator(
+    coerce=True,                    # default coercion on/off
+    strict_output=False,            # default output validation strictness
+    max_output_size_kb=50,          # gateway default output size limit
+                                    # None = no global limit (per-tool limits still apply)
+                                    # startup WARNING if None
+    max_input_size_kb=64,           # gateway default input size limit
+                                    # None = no global limit (per-tool limits still apply)
+                                    # startup WARNING if None
+    custom_validators=[],           # TypeValidator named pairs: [("name", ValidatorInstance)]
+    input_sanitizer=None,           # optional InputSanitizer — runs after type validation
+                                    # moved from ExecutionSandbox (TS-R12)
+)
+```
+
+**Size limit resolution (Convention C-1):**
+```
+Effective input limit  = per-field x-ferrata-max-kb ?? per-tool max_input_size_kb ?? gateway max_input_size_kb ?? None
+Effective output limit = per-tool max_output_size_kb ?? gateway max_output_size_kb ?? None
+```
+If `None` at all levels: no size validation. Two checks apply: total payload against
+effective tool limit, and per-field check against field-level `maxLength` or `x-ferrata-max-kb`.
+
+### 3.8 Execution Flow — before_call
+
+```
+1. Find tool schema:
+   → look up tool_call.name in ctx.selected_tools
+   → if not found: FAIL (ValidationError.TOOL_NOT_IN_CONTEXT)
+     (should not happen if pipeline is correctly ordered —
+      indicates possible prompt injection or router misconfiguration)
+
+2. Check input payload size:
+   → if serialised arguments > max_input_size_kb: FAIL (ValidationError.INPUT_TOO_LARGE)
+
+3. Store raw_arguments:
+   → ctx.raw_arguments = deep copy of tool_call.args (never reference original)
+
+4. For each field in tool_call.args:
+   → resolve TypeValidator for this field (see 3.6.1 resolution order)
+   → call validator.validate(value)
+   → if invalid AND coerce=True:
+       → call validator.transform(value)
+       → if transform succeeds: use transformed value, record coercion in decision
+       → if transform fails: add to error list
+   → if invalid AND coerce=False:
+       → add to error list immediately
+
+5. Check required fields:
+   → for each required field in schema not present in args: add to error list
+
+6. If error list non-empty:
+   → ctx.validation_errors = error_list
+   → ctx.coerced_arguments = ctx.raw_arguments  (no partial coercion on failure)
+   → append PluginDecision(action="REJECTED")
+   → return structured error result to LLM (do NOT throw exception)
+   → pipeline stops — tool does not execute
+
+7. If no type/coercion errors AND InputSanitizer configured:
+   → call input_sanitizer.sanitize(function_name, coerced_arguments)
+   → if allowed=False:
+       → append sanitization error to validation_errors
+       → append PluginDecision(action="REJECTED")
+       → return structured error to LLM (same format as validation failure)
+       → pipeline stops
+
+8. If no errors:
+   → ctx.coerced_arguments = validated_and_coerced_args
+   → ctx.validation_errors = []
+   → append PluginDecision(action="VALIDATED")
+   → return ctx — pipeline continues with coerced_arguments
+```
+
+**Critical note on steps 6 and 7:** SchemaValidator does NOT throw a Python exception on validation or sanitization failure. It returns a structured `ToolResult` with the error as content — exactly as if the tool had executed and returned an error. This allows the LLM to self-correct: it receives the validation error as a tool result and can retry with corrected arguments.
+
+**InputSanitizer note (TS-R12):** `InputSanitizer` was moved from ExecutionSandbox to SchemaValidator because both type validation and sanitization are stateless argument inspection operations with no external dependencies. Keeping both in SchemaValidator gives argument quality one clear owner. ExecutionSandbox retains payload size and null rejection checks as defence-in-depth only.
+
+### 3.9 Execution Flow — after_call
+
+```
+1. Check tool returned an allowed type:
+   → if not dict | str | list | ToolResult:
+       → log warning
+       → attempt str() conversion as last resort
+       → record type violation in PluginDecision
+
+2. Serialise result to string:
+   → dict/list: json.dumps() with ensure_ascii=False
+   → str: as-is
+   → ToolResult: use ToolResult.to_string()
+
+3. Check output size:
+   → if len(serialised) > max_output_size_kb * 1024:
+       → truncate to limit
+       → append truncation notice:
+         "[Result truncated at 50KB. Full result contains N characters.
+          Request a more specific query to retrieve complete data.]"
+       → set was_truncated=True
+
+4. If strict_output=True:
+   → validate serialised result against tool's declared output schema if present
+   → on failure: log warning (never block — tool already executed)
+
+5. Set CallResult.normalised_result = final string
+6. Append PluginDecision(action="OUTPUT_VALIDATED" or "OUTPUT_TRUNCATED")
+7. Return CallResult
+```
+
+**Note on strict_output:** Output validation never stops the pipeline — the tool has already executed. Failures are logged and recorded in the audit trail but the result passes through. Blocking on output validation would cause data loss. Default is `False` — opt-in only.
+
+### 3.10 Structured Error Format
+
+When validation fails, SchemaValidator returns this structure as the tool result:
+
+```json
+{
+  "ferrata_validation_error": true,
+  "tool_name": "get_contract",
+  "errors": [
+    "Field 'start_date': value '01/02/2024' is ambiguous. Please provide date in ISO 8601 format (YYYY-MM-DD), e.g. '2024-01-02' or '2024-02-01'.",
+    "Field 'contract_type': expected one of ['fixed', 'variable', 'hybrid'], got 'standard'."
+  ],
+  "received_arguments": {
+    "contract_id": "CT-1234",
+    "start_date": "01/02/2024",
+    "contract_type": "standard"
+  },
+  "hint": "Please correct the above fields and retry the tool call."
+}
+```
+
+Design decisions in this format:
+- `ferrata_validation_error: true` — LLM can detect this is a validation error, not a business error
+- `errors` — specific, actionable, field-level messages
+- `received_arguments` — LLM sees what it sent, making correction easier
+- `hint` — explicit instruction to retry
+
+### 3.11 PluginDecision Records
+
+SchemaValidator appends up to two `PluginDecision` records — one for input, one for output:
+
+```python
+# Input validation — success with coercion
+PluginDecision(
+    plugin_name="SchemaValidator",
+    action="VALIDATED",
+    detail="2 fields coerced: start_date (us_date→iso8601), active (str→bool)",
+    timestamp=datetime.utcnow(),
+    latency_ms=0.8
+)
+
+# Input validation — failure
+PluginDecision(
+    plugin_name="SchemaValidator",
+    action="REJECTED",
+    detail="2 validation errors: start_date (ambiguous date), contract_type (invalid enum)",
+    timestamp=datetime.utcnow(),
+    latency_ms=0.6
+)
+
+# Output — truncated
+PluginDecision(
+    plugin_name="SchemaValidator",
+    action="OUTPUT_TRUNCATED",
+    detail="Result truncated from 127KB to 50KB",
+    timestamp=datetime.utcnow(),
+    latency_ms=1.2
+)
+```
+
+### 3.12 Error States
+
+| Error | Cause | Pipeline Behaviour |
+|---|---|---|
+| `TOOL_NOT_IN_CONTEXT` | LLM called a tool not in `selected_tools` | Stop pipeline. Return structured error. Log warning — possible prompt injection or router misconfiguration. |
+| `INPUT_TOO_LARGE` | Serialised arguments exceed `max_input_size_kb` | Stop pipeline. Return structured error to LLM. |
+| `VALIDATION_FAILED` | One or more fields invalid, coercion not possible | Stop pipeline. Return structured error to LLM for self-correction. Does NOT throw exception. |
+| `OUTPUT_TYPE_VIOLATION` | Tool returned bytes, class instance, or other disallowed type | Non-fatal. Log warning. Attempt str() conversion. Record in audit. |
+| `OUTPUT_TRUNCATED` | Result exceeds `max_output_size_kb` | Non-fatal. Truncate with notice. Pipeline continues. |
+
+### 3.13 What SchemaValidator Does NOT Do
+
+- **Does not check permissions.** ExecutionSandbox owns that.
+- **Does not enforce rate limits.** ExecutionSandbox owns that.
+- **Does not redact sensitive data.** AuditLogger's RedactionPolicy owns that — SchemaValidator passes `raw_arguments` and `coerced_arguments` through unchanged. Redaction happens at emission time.
+- **Does not parse legacy formats** (XML, CSV, binary). Tool author's responsibility. Ferrata ships `ferrata.utils` helpers.
+- **Does not validate that the tool exists in the registry.** TenantIsolation and SemanticRouter have already established the tool set. `TOOL_NOT_IN_CONTEXT` is a safety check, not primary validation.
+
+### 3.14 Data Shapes Introduced
+
+New shapes introduced by SchemaValidator for Document 1:
+
+```python
+ValidationError  # enum: TOOL_NOT_IN_CONTEXT, INPUT_TOO_LARGE,
+                 # VALIDATION_FAILED, OUTPUT_TYPE_VIOLATION
+
+# Additions to CallContext (Document 1):
+raw_arguments:        dict        # set once by SchemaValidator
+coerced_arguments:    dict        # set once by SchemaValidator
+validation_errors:    list[str]   # set once by SchemaValidator
+
+# Additions to CallResult (Document 1):
+normalised_result:    str         # set by SchemaValidator after_call
+was_truncated:        bool        # set by SchemaValidator after_call
+```
+
+---
+
+*SchemaValidator spec complete. Next: ExecutionSandbox.*
+
+---
+
+## Plugin 4: ExecutionSandbox
+
+### 4.1 Purpose
+
+ExecutionSandbox is the last checkpoint before a tool executes. It enforces four independent concerns in strict order:
+
+1. **Input Sanitization** — payload size limits and null/placeholder rejection
+2. **Permission Verification** — can this tenant/user call this tool with these arguments?
+3. **ExecutionPolicy** — is this call allowed right now given rate limits and time windows?
+4. **Timeout Setup** — wrap the tool execution with a configurable timeout
+
+A denied call at any step stops immediately — subsequent steps do not run. Critically, a permission denial does not consume ExecutionPolicy quota.
+
+ExecutionSandbox does NOT provide OS-level process isolation — it is a governance checkpoint, not a security sandbox in the traditional sense.
+
+### 4.2 Position in Pipeline
+
+```
+TenantIsolation → SemanticRouter → SchemaValidator → [ExecutionSandbox]
+                                                              ↓
+             AuditLogger ← UsageTracker ← RetryManager ← [Tool executes]
+```
+
+ExecutionSandbox is the last `before_call` plugin. After it completes successfully, the tool executes. Its `after_call` hook is a passthrough.
+
+### 4.3 What This Plugin Reads
+
+From `CallContext`:
+
+| Field | Type | Set By | Notes |
+|---|---|---|---|
+| `tenant_id` | `str` | TenantIsolation (immutable) | Used as rate limit key and permission context |
+| `user_id` | `str \| None` | Gateway (immutable) | Passed to PermissionChecker |
+| `tool_call.name` | `str` | Gateway (immutable) | Function being called |
+| `coerced_arguments` | `dict` | SchemaValidator (once-set) | Validated arguments — passed to PermissionChecker for argument-level checks |
+| `options.timeout` | `float` | Caller (optional) | Per-request timeout override |
+| `options.skip_policy` | `bool` | Caller (optional) | Skip ExecutionPolicy check. For internal/admin calls only. Default: `False` |
+
+### 4.4 What This Plugin Writes
+
+| Field | Type | Written To | Notes |
+|---|---|---|---|
+| `execution_context` | `ExecutionContext` | `CallContext` (once-set) | Timeout, policy result, permission result — for downstream plugins and audit |
+| `plugin_decisions` | `list[PluginDecision]` | `CallContext` (append-only) | Appends one decision record per sub-component that runs |
+
+### 4.5 Sub-component 1: Input Sanitization
+
+Runs first. Stateless — no external dependencies.
+
+**Responsibilities:**
+- Enforce payload size limit on `coerced_arguments`
+- Reject null, empty string, or whitespace-only values on required fields
+- These are Ferrata's own enforcement rules — not delegated to tool author
+
+**What it does NOT do:**
+- SQL injection detection
+- Path traversal detection
+- SSRF detection
+- XSS detection
+
+These are delegated to the tool author via the optional `InputSanitizer` interface:
+
+```python
+class InputSanitizer(ABC):
+    @abstractmethod
+    async def sanitize(
+        self,
+        function_name: str,
+        arguments: dict
+    ) -> SanitizationResult:
+        """
+        Inspect arguments for domain-specific threats.
+        Return SanitizationResult(allowed=True) to permit.
+        Return SanitizationResult(allowed=False, reason=...) to block.
+        Never throws an exception for sanitization failures —
+        return allowed=False instead.
+        Only throws for unexpected infrastructure failures.
+        """
+        ...
+```
+
+```python
+SanitizationResult(
+    allowed: bool,
+    reason: str | None   # populated if allowed=False, logged and returned to caller
+)
+```
+
+**Reference implementations:** None shipped — domain-specific by definition. Tool authors implement for their own tools.
+
+**Execution flow:**
+```
+1. Check serialised coerced_arguments size > max_input_size_kb:
+   → if over limit: BLOCK (SandboxError.INPUT_TOO_LARGE)
+   → Note: SchemaValidator may have already caught this — this is a defence-in-depth check
+
+2. For each required field in tool schema:
+   → if value is None, "", or whitespace-only: BLOCK (SandboxError.NULL_REQUIRED_FIELD)
+
+3. If InputSanitizer configured for this tool:
+   → call sanitizer.sanitize(function_name, coerced_arguments)
+   → if allowed=False: BLOCK (SandboxError.SANITIZATION_FAILED)
+```
+
+### 4.6 Sub-component 2: Permission Verification
+
+Runs second, after sanitization passes. Stateless unless client's PermissionChecker implementation requires external calls.
+
+**Interface:**
+
+```python
+class PermissionChecker(ABC):
+    @abstractmethod
+    async def check(
+        self,
+        tenant_id: str,
+        user_id: str | None,
+        function_name: str,
+        arguments: dict        # full coerced arguments — enables argument-level checks
+    ) -> PermissionResult:
+        """
+        Return PermissionResult(allowed=True) to permit.
+        Return PermissionResult(allowed=False, reason=...) to deny.
+        Never throws an exception for permission failures —
+        return allowed=False instead.
+        Only throws for unexpected infrastructure failures
+        (e.g. permission service unreachable).
+        """
+        ...
+```
+
+```python
+PermissionResult(
+    allowed: bool,
+    reason: str | None    # populated if allowed=False
+                          # logged but NOT returned to caller
+                          # (don't reveal permission structure to caller)
+)
+```
+
+**Reference implementations:**
+- `AllowAllChecker` — always returns `allowed=True`. Default. For development and single-tenant deployments where all tenants can call all their scoped tools.
+- `StaticRBACChecker` — checks function_name against a configured role-to-tools mapping. Role derived from `user_id` via a configurable lookup.
+
+**Important on `reason`:** Permission denial reasons are logged internally and appear in the audit record. They are NOT returned to the caller. The caller receives only a generic "permission denied" response — revealing which specific permission rule was violated would expose the permission structure to potential attackers.
+
+**Execution flow:**
+```
+1. Call checker.check(tenant_id, user_id, function_name, coerced_arguments)
+   → if throws infrastructure exception: BLOCK (SandboxError.PERMISSION_SERVICE_UNAVAILABLE)
+   → if allowed=False: BLOCK (SandboxError.PERMISSION_DENIED)
+     → log reason internally
+     → do NOT consume ExecutionPolicy quota
+   → if allowed=True: continue to ExecutionPolicy
+```
+
+### 4.7 Sub-component 3: ExecutionPolicy
+
+Runs third, after permission is granted. Stateful — requires AtomicCounter backend for rate limiting.
+
+**Interface:**
+
+```python
+class ExecutionPolicy(ABC):
+    @abstractmethod
+    async def evaluate(
+        self,
+        tenant_id: str,
+        user_id: str | None,
+        function_name: str,
+        context: PolicyContext
+    ) -> PolicyResult:
+        """
+        Return PolicyResult(allowed=True) to permit execution.
+        Return PolicyResult(allowed=False, reason=..., retry_after=...) to block.
+        Never throws an exception for policy failures —
+        return allowed=False instead.
+        Only throws for infrastructure failures
+        (e.g. counter backend unreachable).
+        """
+        ...
+```
+
+```python
+PolicyContext(
+    timestamp: datetime,         # current time — for TimeWindowPolicy
+    call_count: int | None       # current count if pre-fetched, else None
+)
+
+PolicyResult(
+    allowed: bool,
+    reason: str | None,          # e.g. "Rate limit exceeded: 100/min"
+    retry_after: int | None      # seconds until retry is permitted
+)
+```
+
+**Reference implementations:**
+
+```python
+# Calls per time window — most common
+RateLimitPolicy(
+    limit=100,                   # max calls
+    window_seconds=60,           # per this window
+    counter=RedisCounter(),      # AtomicCounter backend
+    key_strategy="tenant"        # "tenant" | "user" | "function" | "tenant+function"
+)
+
+# Allowed hours with timezone — for business hour enforcement
+TimeWindowPolicy(
+    allowed_days=[0,1,2,3,4],   # Mon-Fri (0=Mon)
+    allowed_hours=(9, 17),       # 09:00-17:00
+    timezone="Europe/London",
+    fallback=PolicyResult(allowed=False, reason="Outside business hours")
+)
+
+# Combine multiple policies
+CompositePolicy(
+    policies=[rate_limit, time_window],
+    operator="AND"               # "AND" (all must pass) | "OR" (any must pass)
+)
+```
+
+**Key strategy for rate limiting:**
+
+| Strategy | Key Pattern | Use Case |
+|---|---|---|
+| `tenant` | `ferrata:rl:{tenant_id}` | Limit total calls per tenant |
+| `user` | `ferrata:rl:{tenant_id}:{user_id}` | Limit calls per user within tenant |
+| `function` | `ferrata:rl:{function_name}` | Limit calls to a specific expensive tool |
+| `tenant+function` | `ferrata:rl:{tenant_id}:{function_name}` | Limit per-tenant calls to specific tool |
+
+**Downstream API rate limit — proactive throttling:**
+
+Tools can declare known downstream rate limits in the tool registry metadata:
+
+```python
+@ferrata_tool(
+    description="Get market data from Bloomberg",
+    downstream_rate_limit=RateLimit(calls=10, window_seconds=60)
+)
+async def get_market_data(ticker: str) -> dict: ...
+```
+
+ExecutionSandbox creates a `RateLimitPolicy` automatically for the tool using this metadata — proactively prevents 429s from the downstream API before they happen. Client does not need to configure this separately.
+
+**Execution flow:**
+```
+1. If options.skip_policy=True:
+   → skip ExecutionPolicy entirely
+   → record in PluginDecision(action="POLICY_SKIPPED")
+   → continue
+
+2. Check for downstream rate limit metadata on tool:
+   → if present: evaluate proactive RateLimitPolicy first
+   → if blocked: BLOCK (SandboxError.DOWNSTREAM_RATE_LIMIT)
+                 with retry_after from policy
+
+3. Evaluate configured ExecutionPolicy:
+   → call policy.evaluate(tenant_id, user_id, function_name, context)
+   → if throws infrastructure exception: BLOCK (SandboxError.POLICY_SERVICE_UNAVAILABLE)
+   → if allowed=False: BLOCK (SandboxError.RATE_LIMITED or SandboxError.OUTSIDE_TIME_WINDOW)
+                       with retry_after if provided
+   → if allowed=True: continue to timeout setup
+```
+
+### 4.8 Sub-component 4: Timeout Setup
+
+Runs last, immediately before tool execution. Stateless.
+
+**Responsibilities:**
+- Determine effective timeout for this call
+- Wrap tool execution in `asyncio.wait_for()` with effective timeout
+- Classify timeout source in `FunctionResult` on expiry
+
+**Timeout priority (highest to lowest):**
+```
+1. options.timeout (per-request override from caller)
+2. tool.timeout_override (per-tool config in registry)
+3. gateway default_timeout (gateway-level config, default: 30s)
+```
+
+**Timeout scenarios:**
+
+| Scenario | Signal | FunctionResult.status |
+|---|---|---|
+| Ferrata asyncio timeout fires | `asyncio.TimeoutError` caught by Ferrata | `TIMEOUT_FERRATA` |
+| Downstream returns HTTP 408 | HTTP response received | `TIMEOUT_DOWNSTREAM` |
+| Downstream returns HTTP 504 | HTTP response received | `TIMEOUT_DOWNSTREAM` |
+| Connection dropped mid-response | `aiohttp.ServerDisconnectedError` or equivalent | `CONNECTION_ERROR` |
+
+**Why distinguish `TIMEOUT_FERRATA` vs `TIMEOUT_DOWNSTREAM`?**
+
+These require different retry strategies:
+- `TIMEOUT_FERRATA` — tool may still be running on the downstream system. Retrying immediately could cause duplicate execution. RetryPolicy should be cautious.
+- `TIMEOUT_DOWNSTREAM` — downstream reported the timeout. Tool did not execute or acknowledged it timed out. Safer to retry after a delay.
+
+**Execution flow:**
+```
+1. Resolve effective timeout:
+   → timeout = options.timeout ?? tool.timeout_override ?? gateway.default_timeout
+
+2. Store ExecutionContext in CallContext:
+   → effective_timeout, permission_result, policy_result
+
+3. Execute tool with timeout:
+   → try:
+       result = await asyncio.wait_for(tool_fn(**coerced_arguments), timeout=timeout)
+   → except asyncio.TimeoutError:
+       return FunctionResult(status=TIMEOUT_FERRATA, latency_ms=timeout*1000)
+```
+
+### 4.9 Configuration
+
+```python
+ExecutionSandbox(
+    permission_checker=AllowAllChecker(),    # default
+    execution_policy=None,                   # no policy by default
+    default_timeout=30.0,                    # seconds — gateway default timeout
+                                             # None = no global timeout (per-tool and
+                                             # per-request timeouts still apply)
+                                             # startup WARNING if None
+    max_input_size_kb=64,                    # defence-in-depth size check only
+                                             # primary size enforcement is in SchemaValidator
+)
+```
+
+**Timeout resolution (Convention C-1):**
+```
+effective_timeout = options.timeout ?? tool.timeout_override ?? default_timeout ?? None
+```
+If `None` at all levels: no `asyncio.wait_for()` wrapper — tool runs to natural completion.
+`input_sanitizer` has been moved to SchemaValidator (TS-R12).
+
+### 4.10 PluginDecision Records
+
+ExecutionSandbox appends one `PluginDecision` per sub-component that runs:
+
+```python
+# Sanitization — blocked
+PluginDecision(
+    plugin_name="ExecutionSandbox.Sanitization",
+    action="BLOCKED",
+    detail="Null value on required field: contract_id",
+    timestamp=datetime.utcnow(),
+    latency_ms=0.2
+)
+
+# Permission — denied
+PluginDecision(
+    plugin_name="ExecutionSandbox.Permission",
+    action="DENIED",
+    detail="[logged internally only — not exposed to caller]",
+    timestamp=datetime.utcnow(),
+    latency_ms=3.1
+)
+
+# Policy — blocked
+PluginDecision(
+    plugin_name="ExecutionSandbox.Policy",
+    action="BLOCKED",
+    detail="Rate limit exceeded: 100 calls/min for tenant biz_unit_a. Retry after 42s.",
+    timestamp=datetime.utcnow(),
+    latency_ms=1.4
+)
+
+# Timeout setup — allowed
+PluginDecision(
+    plugin_name="ExecutionSandbox.Timeout",
+    action="ALLOWED",
+    detail="Effective timeout: 60.0s (per-request override)",
+    timestamp=datetime.utcnow(),
+    latency_ms=0.1
+)
+```
+
+### 4.11 Error States
+
+| Error | Sub-component | Cause | Pipeline Behaviour |
+|---|---|---|---|
+| `INPUT_TOO_LARGE` | Sanitization | Payload exceeds size limit | Block. Return structured error. |
+| `NULL_REQUIRED_FIELD` | Sanitization | Required field is null/empty | Block. Return structured error. |
+| `SANITIZATION_FAILED` | Sanitization | InputSanitizer returned allowed=False | Block. Return structured error. |
+| `PERMISSION_DENIED` | Permission | PermissionChecker returned allowed=False | Block. Generic denial to caller. Reason logged internally only. Does NOT consume policy quota. |
+| `PERMISSION_SERVICE_UNAVAILABLE` | Permission | PermissionChecker threw infrastructure exception | Block. Log error. |
+| `RATE_LIMITED` | Policy | RateLimitPolicy blocked | Block. Include retry_after if available. |
+| `OUTSIDE_TIME_WINDOW` | Policy | TimeWindowPolicy blocked | Block. Include next allowed window in message. |
+| `DOWNSTREAM_RATE_LIMIT` | Policy | Proactive downstream limit reached | Block. Include retry_after. |
+| `POLICY_SERVICE_UNAVAILABLE` | Policy | ExecutionPolicy threw infrastructure exception | Block. Log error. |
+| `TIMEOUT_FERRATA` | Timeout | asyncio.wait_for fired | Return FunctionResult to RetryManager. |
+| `TIMEOUT_DOWNSTREAM` | Timeout | Downstream returned 408/504 | Return FunctionResult to RetryManager. |
+| `CONNECTION_ERROR` | Timeout | Connection dropped | Return FunctionResult to RetryManager. |
+
+**Note:** `TIMEOUT_FERRATA`, `TIMEOUT_DOWNSTREAM`, and `CONNECTION_ERROR` are not pipeline blocks — they are `FunctionResult` statuses passed to RetryManager for policy evaluation.
+
+### 4.12 What ExecutionSandbox Does NOT Do
+
+- **Does not validate argument types or schemas.** SchemaValidator owns that.
+- **Does not manage conversation history.** Host application owns that.
+- **Does not provide OS-level process isolation.** Tools run in the same process as Ferrata.
+- **Does not detect SQL injection, XSS, or path traversal.** Tool author's responsibility via InputSanitizer.
+- **Does not manage tenant identity.** TenantIsolation owns that.
+- **Does not retry failed calls.** RetryManager owns that.
+
+### 4.13 after_call Hook
+
+ExecutionSandbox's `after_call` hook is a passthrough — it returns the result unchanged. All ExecutionSandbox work happens in `before_call` and during tool execution (timeout wrapping).
+
+### 4.14 Data Shapes Introduced
+
+New shapes introduced by ExecutionSandbox for Document 1:
+
+```python
+ExecutionContext(
+    effective_timeout: float,
+    permission_result: PermissionResult,
+    policy_result: PolicyResult | None,   # None if no policy configured
+    sanitization_allowed: bool
+)
+
+PermissionResult(
+    allowed: bool,
+    reason: str | None
+)
+
+PolicyResult(
+    allowed: bool,
+    reason: str | None,
+    retry_after: int | None
+)
+
+PolicyContext(
+    timestamp: datetime,
+    call_count: int | None
+)
+
+SanitizationResult(
+    allowed: bool,
+    reason: str | None
+)
+
+SandboxError  # enum: INPUT_TOO_LARGE, NULL_REQUIRED_FIELD,
+              # SANITIZATION_FAILED, PERMISSION_DENIED,
+              # PERMISSION_SERVICE_UNAVAILABLE, RATE_LIMITED,
+              # OUTSIDE_TIME_WINDOW, DOWNSTREAM_RATE_LIMIT,
+              # POLICY_SERVICE_UNAVAILABLE
+
+# FunctionResult status values introduced here (used by RetryManager):
+# TIMEOUT_FERRATA, TIMEOUT_DOWNSTREAM, CONNECTION_ERROR
+
+# Additions to CallContext (Document 1):
+execution_context: ExecutionContext   # set once by ExecutionSandbox
+```
+
+---
+
+*ExecutionSandbox spec complete. Next: RetryManager.*
+
+---
+
+## Plugin 5: RetryManager
+
+### 5.1 Purpose
+
+RetryManager intercepts the result of every tool execution and decides what to do with it. It does three things:
+
+1. **Classifies the failure** — what kind of failure was this?
+2. **Asks the client's RetryPolicy** — should we retry, and if so how?
+3. **Escalates** — if max retries exhausted or RetryPolicy says no, hand off to EscalationHandler
+
+RetryManager never makes its own retry decisions. It owns the mechanism — classification, timing, escalation — but the client owns the policy.
+
+### 5.2 Position in Pipeline
+
+```
+TenantIsolation → SemanticRouter → SchemaValidator → ExecutionSandbox
+                                                              ↓
+             AuditLogger ← UsageTracker ← [RetryManager] ← [Tool executes]
+```
+
+RetryManager is the first `after_call` plugin. It receives the raw `FunctionResult` from tool execution before UsageTracker or AuditLogger see it. If it retries, the entire pipeline from ExecutionSandbox onwards re-executes — SchemaValidator and earlier plugins do not re-run.
+
+### 5.3 What This Plugin Reads
+
+From `CallResult`:
+
+| Field | Type | Set By | Notes |
+|---|---|---|---|
+| `raw_result` | `dict \| str \| list \| ToolResult \| None` | Tool execution | None if tool threw an exception |
+| `function_result` | `FunctionResult` | ExecutionSandbox / tool execution | Status, http_status_code, retry_after, error_message, latency_ms |
+| `attempt_number` | `int` | RetryManager (self-managed) | Current attempt count. 1 on first call. |
+
+From `CallContext`:
+
+| Field | Type | Set By | Notes |
+|---|---|---|---|
+| `coerced_arguments` | `dict` | SchemaValidator | Passed to re-execution on retry |
+| `tool_call` | `ToolCall` | Gateway (immutable) | Used to re-execute the same tool |
+| `tenant_id` | `str` | TenantIsolation (immutable) | For logging and escalation context |
+
+### 5.4 What This Plugin Writes
+
+| Field | Type | Written To | Notes |
+|---|---|---|---|
+| `final_result` | `FunctionResult` | `CallResult` | The result after all retry attempts — success or final failure |
+| `retry_count` | `int` | `CallResult` | Total retries attempted. 0 if succeeded on first attempt. |
+| `escalated` | `bool` | `CallResult` | True if EscalationHandler was called |
+| `plugin_decisions` | `list[PluginDecision]` | `CallContext` (append-only) | One record per attempt |
+
+### 5.5 Interfaces
+
+#### 5.5.1 RetryPolicy
+
+```python
+class RetryPolicy(ABC):
+    @abstractmethod
+    async def should_retry(
+        self,
+        attempt: int,
+        result: FunctionResult
+    ) -> RetryDecision:
+        """
+        Called after every failed tool execution.
+        attempt: current attempt number (1 = first failure)
+        result: classified FunctionResult from this attempt
+
+        Return RetryDecision(should_retry=True, delay_seconds=..., reason=...)
+        to retry after delay.
+        Return RetryDecision(should_retry=False, reason=...) to stop.
+
+        Never throws an exception — if policy evaluation fails,
+        RetryManager treats it as should_retry=False and escalates.
+        """
+        ...
+```
+
+```python
+RetryDecision(
+    should_retry: bool,
+    delay_seconds: float,  # 0.0 for immediate retry
+    reason: str            # logged by RetryManager in PluginDecision
+)
+```
+
+**Reference implementations:**
+
+```python
+# Default — safest option
+# Only retries validation errors for model self-correction
+# All infrastructure failures escalate immediately
+ModelCorrectionOnlyPolicy(
+    max_attempts=3,        # max 3 attempts total (1 original + 2 retries)
+    delay_seconds=0.0      # no delay — model self-correction is fast, no backoff needed
+)
+
+# Opt-in — configurable per failure type with exponential backoff
+# Clients should customise or replace for their specific downstream APIs
+StandardRetryPolicy(
+    on_validation_error=RetryConfig(
+        max_attempts=3, base_delay=0.0
+    ),
+    on_timeout_ferrata=RetryConfig(max_attempts=1),      # max_attempts=1 means no retries
+    on_timeout_downstream=RetryConfig(
+        max_attempts=2, base_delay=5.0, backoff_factor=1.5, jitter=True
+    ),
+    on_http_5xx=RetryConfig(
+        max_attempts=3, base_delay=2.0, backoff_factor=2.0,
+        max_delay=30.0, jitter=True                      # 2s, 4s, 8s — capped at 30s
+    ),
+    on_http_429=RetryConfig(
+        max_attempts=3, base_delay=1.0, backoff_factor=2.0,
+        max_delay=60.0, jitter=True,
+        respect_retry_after=True                         # use server's Retry-After if present
+    ),
+    on_connection_error=RetryConfig(max_attempts=1),     # never retry
+    on_permission_denied=RetryConfig(max_attempts=1),    # never retry
+)
+```
+
+**retry_after normalisation (TS-R16):** `FunctionResult.retry_after` is always in
+**seconds** (integer). Tool authors are responsible for normalising from whatever
+format their downstream uses — milliseconds, Unix timestamp, header vs response body.
+`respect_retry_after=True` in `RetryConfig` uses this value directly as the delay.
+
+#### 5.5.2 EscalationHandler
+
+```python
+class EscalationHandler(ABC):
+    @abstractmethod
+    async def handle(
+        self,
+        context: EscalationContext
+    ) -> None:
+        """
+        Called when RetryPolicy says should_retry=False
+        or max attempts exhausted.
+        Never throws an exception — escalation failures are logged only.
+        """
+        ...
+```
+
+```python
+EscalationContext(
+    tenant_id: str,
+    user_id: str | None,
+    tool_call: ToolCall,
+    final_result: FunctionResult,
+    attempt_count: int,
+    retry_decisions: list[RetryDecision],  # full history of retry decisions
+    request_id: str
+)
+```
+
+**Reference implementations:**
+- `LogAndFailEscalation` **(default)** — logs full context at ERROR level, returns structured error to caller.
+- `WebhookEscalation` — POSTs `EscalationContext` as JSON to a configured URL. For alerting integrations.
+
+### 5.6 FunctionResult Status Classification
+
+RetryManager classifies every tool execution outcome into one of these statuses. Classification happens before RetryPolicy is consulted.
+
+| Status | Source | Meaning |
+|---|---|---|
+| `SUCCESS` | Tool returned normally | No retry needed. Pass result through. |
+| `VALIDATION_ERROR` | SchemaValidator returned structured error | Model sent bad arguments. Self-correction candidate. |
+| `TIMEOUT_FERRATA` | `asyncio.TimeoutError` caught by ExecutionSandbox | Ferrata's timeout fired. Tool may still be running downstream. Retry with caution. |
+| `TIMEOUT_DOWNSTREAM` | HTTP 408 or 504 from downstream | Downstream reported timeout. Tool did not execute or acknowledged failure. |
+| `HTTP_5XX` | HTTP 5xx from downstream (not 504) | Downstream error. May be transient. |
+| `HTTP_429` | HTTP 429 from downstream | Rate limited by downstream API. Retry after delay. |
+| `HTTP_4XX` | HTTP 4xx from downstream (not 429) | Client error. Permanent. Never retry. |
+| `CONNECTION_ERROR` | Connection dropped, DNS failure, etc. | Infrastructure failure. Escalate immediately. |
+| `PERMISSION_DENIED` | ExecutionSandbox blocked — permission | Permanent. Never retry. |
+| `POLICY_BLOCKED` | ExecutionSandbox blocked — rate limit / time window | Permanent for this request. Never retry. |
+| `TOOL_ERROR` | Tool threw an unhandled Python exception | Tool implementation error. Log with full traceback. Never retry. |
+
+**Hard rules — RetryPolicy is never consulted for these:**
+
+```
+PERMISSION_DENIED  → always escalate immediately
+POLICY_BLOCKED     → always escalate immediately
+HTTP_4XX           → always escalate immediately (except 429)
+TOOL_ERROR         → always escalate immediately
+SUCCESS            → never retry, pass through
+```
+
+For all other statuses, RetryPolicy is consulted.
+
+### 5.7 Retry Execution Flow
+
+```
+1. Receive FunctionResult from tool execution
+
+2. If status == SUCCESS:
+   → set CallResult.final_result = FunctionResult
+   → set CallResult.retry_count = attempt_number - 1
+   → append PluginDecision(action="PASSED_THROUGH")
+   → return CallResult — no retry
+
+3. Check hard rules (see 5.6):
+   → if status is in hard-escalate list:
+       → call escalation_handler.handle(EscalationContext)
+       → set CallResult.escalated = True
+       → append PluginDecision(action="ESCALATED", detail=reason)
+       → return CallResult with final failure result
+
+4. Consult RetryPolicy:
+   → call policy.should_retry(attempt_number, function_result)
+   → if policy throws exception:
+       → treat as should_retry=False
+       → log policy failure
+       → escalate
+
+5. If RetryDecision.should_retry=False:
+   → call escalation_handler.handle(EscalationContext)
+   → set CallResult.escalated = True
+   → append PluginDecision(action="ESCALATED", detail=decision.reason)
+   → return CallResult with final failure result
+
+6. If RetryDecision.should_retry=True:
+   → append PluginDecision(action="RETRYING", detail=decision.reason,
+                            delay_seconds=decision.delay_seconds)
+   → if decision.delay_seconds > 0: await asyncio.sleep(decision.delay_seconds)
+   → increment attempt_number
+   → re-execute tool via ExecutionSandbox (SchemaValidator and earlier do not re-run)
+   → go back to step 1 with new FunctionResult
+```
+
+**What re-executes on retry:**
+```
+Does NOT re-run:     TenantIsolation, SemanticRouter, SchemaValidator
+DOES re-run:         ExecutionSandbox (permission + policy + timeout)
+                     Tool execution
+                     RetryManager (evaluates new result)
+                     UsageTracker (records each attempt)
+                     AuditLogger (records each attempt)
+```
+
+This is important — each retry attempt is independently permission-checked, policy-checked, timed out, and recorded. A retry cannot bypass ExecutionSandbox.
+
+### 5.8 Handling retry_after
+
+When `FunctionResult.retry_after` is populated (from HTTP 429 Retry-After header or response body):
+
+```python
+# RetryManager passes retry_after to RetryPolicy via FunctionResult
+# RetryPolicy decides whether to respect it
+
+# StandardRetryPolicy with respect_retry_after=True:
+if result.retry_after:
+    delay = result.retry_after          # use server's suggested delay
+else:
+    delay = config.delay_seconds        # use configured delay
+
+# StandardRetryPolicy with respect_retry_after=False:
+delay = config.delay_seconds            # always use configured delay
+
+# ModelCorrectionOnlyPolicy:
+# never sees HTTP_429 — that goes through StandardRetryPolicy or escalates
+```
+
+RetryManager never makes retry_after decisions itself — it passes the value through to RetryPolicy. The client decides whether to respect it.
+
+### 5.9 Model Self-Correction Flow
+
+When `status == VALIDATION_ERROR`, the retry is a self-correction loop:
+
+```
+Attempt 1:
+    → LLM sent: {"contract_id": "CT-1234", "start_date": "01/02/2024"}
+    → SchemaValidator: REJECTED — ambiguous date
+    → FunctionResult(status=VALIDATION_ERROR,
+                     error_message=structured_error_json)
+    → RetryPolicy: should_retry=True (ModelCorrectionOnlyPolicy)
+
+Attempt 2:
+    → structured error fed back to LLM as tool result
+    → LLM self-corrects: {"contract_id": "CT-1234", "start_date": "2024-01-02"}
+    → SchemaValidator: VALIDATED
+    → Tool executes successfully
+    → FunctionResult(status=SUCCESS)
+    → RetryPolicy: not consulted — SUCCESS passes through
+```
+
+**Important:** On a VALIDATION_ERROR retry, the new arguments come from the LLM — not from RetryManager. RetryManager signals the calling application that a self-correction loop is needed. The calling application feeds the error back to the LLM and calls `gateway.execute()` again with the LLM's corrected tool call.
+
+This means VALIDATION_ERROR retries are not internal retries — they require a round trip to the LLM. RetryManager tracks the attempt count across these round trips.
+
+### 5.10 Configuration
+
+```python
+RetryManager(
+    policy=ModelCorrectionOnlyPolicy(),    # default
+    escalation_handler=LogAndFailEscalation(),  # default
+)
+```
+
+### 5.11 PluginDecision Records
+
+```python
+# Passed through — success on first attempt
+PluginDecision(
+    plugin_name="RetryManager",
+    action="PASSED_THROUGH",
+    detail="Tool succeeded on first attempt",
+    timestamp=datetime.utcnow(),
+    latency_ms=0.1
+)
+
+# Retrying
+PluginDecision(
+    plugin_name="RetryManager",
+    action="RETRYING",
+    detail="HTTP_5XX on attempt 1. Retrying after 2.0s. Policy: StandardRetryPolicy.",
+    timestamp=datetime.utcnow(),
+    latency_ms=2001.3   # includes delay
+)
+
+# Escalated
+PluginDecision(
+    plugin_name="RetryManager",
+    action="ESCALATED",
+    detail="HTTP_5XX — max attempts (2) exhausted. EscalationHandler called.",
+    timestamp=datetime.utcnow(),
+    latency_ms=6043.2
+)
+```
+
+### 5.12 Error States
+
+| Condition | Behaviour |
+|---|---|
+| `RetryPolicy.should_retry()` throws exception | Treat as should_retry=False. Log policy failure. Escalate. |
+| `EscalationHandler.handle()` throws exception | Log escalation failure. Return final FunctionResult to caller regardless. Escalation failure must never prevent the caller receiving a response. |
+| Infinite retry loop detected (attempt_number > 10) | Hard stop regardless of RetryPolicy decision. Log warning. Escalate. Safety net against misconfigured policies. |
+| `asyncio.sleep()` interrupted during delay | Treat as should_retry=False. Log interruption. Escalate. |
+
+### 5.13 What RetryManager Does NOT Do
+
+- **Does not make its own retry decisions.** RetryPolicy owns that entirely.
+- **Does not modify arguments on retry.** Arguments come from the LLM on self-correction retries. For infrastructure retries, the same `coerced_arguments` are reused.
+- **Does not re-run SemanticRouter or SchemaValidator on retry.** Only ExecutionSandbox onwards re-runs.
+- **Does not swallow escalation failures.** If EscalationHandler throws, the failure is logged but the caller still receives a response.
+- **Does not enforce max_attempts itself.** Max attempts are a RetryPolicy concern — RetryManager only stops when RetryPolicy returns should_retry=False or a hard rule applies.
+
+### 5.14 Data Shapes Introduced
+
+New shapes introduced by RetryManager for Document 1:
+
+```python
+FunctionResult(
+    status: FunctionResultStatus,  # enum — see 5.6
+    http_status_code: int | None,
+    retry_after: int | None,       # seconds, from Retry-After header
+    error_message: str | None,
+    raw_result: dict | str | list | ToolResult | None,
+    latency_ms: float
+)
+
+FunctionResultStatus  # enum: SUCCESS, VALIDATION_ERROR, TIMEOUT_FERRATA,
+                      # TIMEOUT_DOWNSTREAM, HTTP_5XX, HTTP_429, HTTP_4XX,
+                      # CONNECTION_ERROR, PERMISSION_DENIED, POLICY_BLOCKED,
+                      # TOOL_ERROR
+
+RetryDecision(
+    should_retry: bool,
+    delay_seconds: float,
+    reason: str
+)
+
+EscalationContext(
+    tenant_id: str,
+    user_id: str | None,
+    tool_call: ToolCall,
+    final_result: FunctionResult,
+    attempt_count: int,
+    retry_decisions: list[RetryDecision],
+    request_id: str
+)
+
+# Additions to CallResult (Document 1):
+final_result:   FunctionResult   # set by RetryManager
+retry_count:    int              # set by RetryManager
+escalated:      bool             # set by RetryManager
+```
+
+---
+
+*RetryManager spec complete. Next: UsageTracker.*
+
+---
+
+## Plugin 6: UsageTracker
+
+### 6.1 Purpose
+
+UsageTracker observes every tool call execution and emits structured telemetry via OpenTelemetry. It answers the operational question: *what is happening in my system right now and over time?*
+
+It emits three OTel signal types:
+- **Metrics** — counters and histograms for dashboards, alerts, and capacity planning
+- **Traces** — spans for latency analysis and request-level debugging
+- **Logs** — structured records (shared responsibility with AuditLogger — same OTel SDK instance, different signal types)
+
+UsageTracker is concerned with **operational observability**. AuditLogger is concerned with **compliance and audit**. They are separate plugins with separate concerns — but they share the same OTel SDK instance configured once at gateway level.
+
+### 6.2 Position in Pipeline
+
+```
+TenantIsolation → SemanticRouter → SchemaValidator → ExecutionSandbox
+                                                              ↓
+              AuditLogger ← [UsageTracker] ← RetryManager ← [Tool executes]
+```
+
+UsageTracker runs after RetryManager — it sees the final outcome including retry count. AuditLogger runs after UsageTracker.
+
+### 6.3 What This Plugin Reads
+
+From `CallContext`:
+
+| Field | Type | Set By | Notes |
+|---|---|---|---|
+| `tenant_id` | `str` | TenantIsolation (immutable) | Primary attribution dimension |
+| `user_id` | `str \| None` | Gateway (immutable) | Secondary attribution dimension |
+| `request_id` | `str` | Gateway (immutable) | Links metrics to trace |
+| `tool_call.name` | `str` | Gateway (immutable) | Function name dimension |
+| `selected_tools` | `list[RankedTool]` | SemanticRouter | tools_available count |
+| `plugin_decisions` | `list[PluginDecision]` | All plugins | Per-plugin latency breakdown |
+| `execution_context` | `ExecutionContext` | ExecutionSandbox | Timeout, permission, policy results |
+
+From `CallResult`:
+
+| Field | Type | Set By | Notes |
+|---|---|---|---|
+| `final_result` | `FunctionResult` | RetryManager | Final status, latency_ms |
+| `retry_count` | `int` | RetryManager | Total retries attempted |
+| `escalated` | `bool` | RetryManager | Whether escalation was triggered |
+| `was_truncated` | `bool` | SchemaValidator | Whether output was truncated |
+
+### 6.4 What This Plugin Writes
+
+UsageTracker does not write to `CallContext` or `CallResult`. It is a pure observer — read only, no side effects on the pipeline state.
+
+It appends one `PluginDecision` to confirm emission:
+
+```python
+PluginDecision(
+    plugin_name="UsageTracker",
+    action="EMITTED",
+    detail="Metrics + trace span emitted. trace_id=abc123",
+    timestamp=datetime.utcnow(),
+    latency_ms=1.2
+)
+```
+
+### 6.5 OTel Metrics Emitted
+
+All metrics include these base attributes on every data point:
+
+| Attribute | Value | Notes |
+|---|---|---|
+| `ferrata.tenant_id` | `ctx.tenant_id` | Always present |
+| `ferrata.function_name` | `ctx.tool_call.name` | Always present |
+| `ferrata.outcome` | `final_result.status` | SUCCESS, VALIDATION_ERROR, etc. |
+| `ferrata.user_id` | `ctx.user_id` | Present if user_id set |
+
+**Metrics:**
+
+| Metric | Type | Additional Attributes | Description |
+|---|---|---|---|
+| `ferrata.tool.calls.total` | Counter | — | Total call attempts including retries |
+| `ferrata.tool.calls.duration` | Histogram | — | End-to-end latency in ms including retries |
+| `ferrata.tool.execution.duration` | Histogram | — | Tool execution latency only (excludes Ferrata overhead) |
+| `ferrata.tool.input.bytes` | Histogram | — | Serialised coerced_arguments size in bytes |
+| `ferrata.tool.output.bytes` | Histogram | — | Serialised result size in bytes |
+| `ferrata.tool.retries.total` | Counter | `failure_type` | Retry attempts by failure type |
+| `ferrata.tool.escalations.total` | Counter | `failure_type` | Escalations by failure type |
+| `ferrata.router.tools.available` | Histogram | — | Size of all_tenant_tools |
+| `ferrata.router.tools.selected` | Histogram | — | Size of selected_tools |
+| `ferrata.router.selection.ratio` | Histogram | — | selected / available — routing selectivity |
+| `ferrata.sandbox.denied.total` | Counter | `reason_type` | Permission denials |
+| `ferrata.sandbox.policy.blocked` | Counter | `policy_type` | ExecutionPolicy blocks |
+| `ferrata.validator.coercions.total` | Counter | `field_name`, `validator` | Successful coercions by field and validator |
+| `ferrata.validator.rejections.total` | Counter | `field_name`, `reason` | Validation rejections by field |
+| `ferrata.output.truncated.total` | Counter | — | Calls where output was truncated |
+| `ferrata.budget.alert_level` | Gauge | — | Current budget alert level (0=NONE, 1=WARNING, 2=CRITICAL) |
+
+### 6.6 OTel Traces
+
+Each `gateway.execute()` call is a root span. Plugins are child spans.
+
+**Span hierarchy:**
+
+```
+ferrata.execute (root span)
+    ├── ferrata.tenant_isolation
+    ├── ferrata.semantic_router
+    │       └── ferrata.embedding.query      (child — embedding API call)
+    ├── ferrata.schema_validator
+    ├── ferrata.execution_sandbox
+    │       ├── ferrata.permission_check
+    │       └── ferrata.policy_check
+    ├── ferrata.tool.execution               (the actual tool call)
+    ├── ferrata.retry_manager                (one span per attempt)
+    ├── ferrata.usage_tracker
+    └── ferrata.audit_logger
+```
+
+**Root span attributes:**
+
+| Attribute | Value |
+|---|---|
+| `ferrata.request_id` | `ctx.request_id` |
+| `ferrata.tenant_id` | `ctx.tenant_id` |
+| `ferrata.user_id` | `ctx.user_id` |
+| `ferrata.function_name` | `ctx.tool_call.name` |
+| `ferrata.outcome` | `final_result.status` |
+| `ferrata.retry_count` | `result.retry_count` |
+| `ferrata.escalated` | `result.escalated` |
+
+**W3C Trace Context:** `traceparent` and `tracestate` headers propagated from parent application if present — Ferrata's root span becomes a child span of the application's trace. Connects Ferrata activity to the broader request context in the observability backend.
+
+**`get_tools()` tracing:**
+
+```
+ferrata.get_tools (root span)
+    ├── ferrata.tenant_isolation
+    └── ferrata.semantic_router
+            └── ferrata.embedding.query
+```
+
+Both `get_tools()` and `execute()` produce traces. `request_id` links them if the caller passes the same `request_id` for both calls in the same logical request.
+
+### 6.7 BudgetProvider Interface
+
+```python
+class BudgetProvider(ABC):
+    @abstractmethod
+    async def get_budget_status(
+        self,
+        tenant_id: str
+    ) -> BudgetStatus:
+        """
+        Return current budget status for this tenant.
+        Called before every tool execution.
+        Ferrata caches the result — see 6.8.
+
+        Never throws an exception for budget failures —
+        return BudgetStatus(alert_level=NONE) as safe default
+        if budget service is unavailable.
+        Only throws for truly unexpected infrastructure failures.
+        """
+        ...
+```
+
+```python
+BudgetStatus(
+    alert_level: AlertLevel,      # NONE | WARNING | CRITICAL
+    current_usage: dict | None,   # optional — for audit log enrichment
+    message: str | None           # optional — human readable context
+)
+
+AlertLevel  # enum: NONE, WARNING, CRITICAL
+            # computed by client based on their own business rules
+            # Ferrata never computes this
+```
+
+**Reference implementations:**
+- `NoBudgetProvider` **(default)** — always returns `BudgetStatus(alert_level=NONE)`. No budget enforcement.
+- `DefaultBudgetProvider` — uniform limits for all tenants. Compares `current_usage` against configured thresholds. Client provides usage source.
+
+**Ferrata's only budget action:**
+
+| alert_level | Ferrata Action |
+|---|---|
+| `NONE` | Continue — no action |
+| `WARNING` | Continue — log warning, emit `ferrata.budget.alert_level` gauge metric |
+| `CRITICAL` | Block call — return structured error to caller |
+
+Client owns all alerting, notifications, and business rule decisions entirely.
+
+### 6.8 Budget Status Cache
+
+BudgetProvider is called before every tool execution. Without caching, this adds a network round trip to every request — unacceptable in production.
+
+```python
+UsageTracker(
+    budget_provider=NoBudgetProvider(),
+    budget_cache_ttl=60,    # seconds, default: 60
+                            # None = no caching (not recommended in production)
+)
+```
+
+Cache key: `ferrata:budget:{tenant_id}`
+
+Cache behaviour:
+- **Cache hit** — return cached `BudgetStatus`. Do not call `BudgetProvider`.
+- **Cache miss** — call `BudgetProvider`, cache result for TTL, return result.
+- **Cache unavailable** — call `BudgetProvider` directly. Log warning. Never block on cache failure.
+- **TTL=None** — no caching. Every call hits BudgetProvider. Only for testing or very low volume.
+
+**TTL tradeoff:** A 60 second TTL means a tenant that hits CRITICAL budget may continue for up to 60 seconds before being blocked. This is a deliberate tradeoff — real-time budget enforcement requires TTL=0 which adds per-call latency. Teams requiring real-time enforcement should set `budget_cache_ttl=0` and accept the latency cost.
+
+Cache backend is the same shared cache backend used by TenantIsolation and Tool Registry — configured once at gateway level.
+
+### 6.9 Execution Flow — after_call
+
+```
+1. Check budget (before_call actually — UsageTracker has meaningful before_call):
+   → check budget cache for tenant_id
+   → on cache miss: call budget_provider.get_budget_status(tenant_id)
+   → if alert_level == CRITICAL: BLOCK — return structured error before tool executes
+   → if alert_level == WARNING: log warning, emit gauge metric, continue
+   → if alert_level == NONE: continue
+
+2. after_call — emit metrics:
+   → emit all metrics from Section 6.5
+   → record end-to-end latency
+
+3. Complete root OTel span:
+   → set all root span attributes
+   → set span status: OK on SUCCESS, ERROR on any failure
+   → close span
+
+4. Append PluginDecision
+5. Return CallResult unchanged
+```
+
+**Note on before_call:** UsageTracker is primarily an `after_call` plugin but has one meaningful `before_call` responsibility — budget checking. This is the one case where an "observer" plugin needs to run before the tool executes. This does not violate the pipeline order — UsageTracker still sits in positions 6 in the after_call chain, but its before_call hook runs in position 6 of the before_call chain too.
+
+### 6.10 Configuration
+
+```python
+UsageTracker(
+    otel_tracer=None,              # OTel Tracer — configured at gateway level
+    otel_meter=None,               # OTel Meter — configured at gateway level
+    budget_provider=NoBudgetProvider(),
+    budget_cache_ttl=60,           # seconds
+    emit_user_id=True,             # False to omit user_id from all OTel attributes
+                                   # for privacy-sensitive deployments
+)
+```
+
+### 6.11 OTel SDK Configuration
+
+OTel SDK is configured once at gateway level — not per plugin:
+
+```python
+gateway = ToolGateway(
+    otel_endpoint="https://otel-collector.internal:4317",
+    otel_service_name="ferrata",
+    otel_resource_attributes={
+        "deployment.environment": "production",
+        "service.version": "1.0.0"
+    }
+)
+```
+
+Both UsageTracker and AuditLogger use the same configured SDK instance. One endpoint, three signal types (metrics, traces, logs), zero duplication.
+
+**Exporters by environment:**
+
+| Environment | Exporter | Notes |
+|---|---|---|
+| Development | `ConsoleSpanExporter` + `ConsoleMetricExporter` | Zero infrastructure. Prints to stdout. |
+| Testing | `InMemorySpanExporter` + `InMemoryMetricExporter` | Assertions against emitted telemetry in tests. |
+| Production | `OTLPSpanExporter` + `OTLPMetricExporter` | Sends to configured OTel collector endpoint. |
+
+### 6.12 Error States
+
+| Condition | Behaviour |
+|---|---|
+| `BudgetProvider.get_budget_status()` throws exception | Treat as `alert_level=NONE` — safe default. Log warning. Never block a call because budget service is unavailable. |
+| Budget cache unavailable | Call BudgetProvider directly. Log warning. Continue. |
+| OTel emission fails | Log warning. Never block or fail a call because telemetry emission failed. Telemetry is observability — it must never affect the observed system. |
+| `CRITICAL` budget level | Block call before execution. Return structured error to caller. This is the one case where UsageTracker stops the pipeline. |
+
+**Critical principle on OTel failures:** OTel emission failures are always non-fatal. A call that succeeds must succeed even if telemetry emission fails. The inverse — failing a tool call because Datadog is down — would be indefensible in production.
+
+### 6.13 What UsageTracker Does NOT Do
+
+- **Does not maintain usage counters.** It emits metrics — counting is the OTel backend's job.
+- **Does not compute alert_level.** Client owns that via BudgetProvider.
+- **Does not send alerts or notifications.** Client's alerting infrastructure handles that.
+- **Does not write audit records.** AuditLogger owns that.
+- **Does not redact sensitive data from metrics.** Metrics contain dimensions (tenant_id, function_name, outcome) — not argument values. No redaction needed.
+- **Does not store telemetry.** OTel collector and backend own that.
+
+### 6.14 Data Shapes Introduced
+
+New shapes introduced by UsageTracker for Document 1:
+
+```python
+BudgetStatus(
+    alert_level: AlertLevel,
+    current_usage: dict | None,
+    message: str | None
+)
+
+AlertLevel  # enum: NONE, WARNING, CRITICAL
+
+# No new CallContext or CallResult fields —
+# UsageTracker is a pure observer on the read side
+# Budget check result is not written to CallContext —
+# it is a transient decision, recorded in PluginDecision only
+```
+
+---
+
+*UsageTracker spec complete. Next: AuditLogger.*
+
+---
+
+## Plugin 7: AuditLogger
+
+### 7.1 Purpose
+
+AuditLogger produces the compliance-grade audit trail for every tool call that passes through Ferrata. It answers the compliance question: *who called what, with what arguments, and what happened — provably and durably.*
+
+It is the last plugin in the pipeline. By the time AuditLogger runs, every other plugin has completed — the full picture of what happened is available in `CallContext` and `CallResult`.
+
+AuditLogger has two distinct responsibilities:
+
+1. **Durability** — write audit records to a WAL before tool execution so no executed call is ever unrecorded
+2. **Emission** — emit complete, redacted audit records to OTel Logs after tool execution
+
+### 7.2 Position in Pipeline
+
+```
+TenantIsolation → SemanticRouter → SchemaValidator → ExecutionSandbox
+                                                              ↓
+             [AuditLogger] ← UsageTracker ← RetryManager ← [Tool executes]
+                  ↑
+         [AuditLogger before_call — WAL write]
+```
+
+AuditLogger is the last `after_call` plugin. Its `before_call` hook runs last in the before_call chain — immediately before tool execution — to write the WAL record with maximum pipeline context.
+
+### 7.3 What This Plugin Reads
+
+AuditLogger reads everything — it is the system of record for the entire pipeline execution.
+
+From `CallContext`:
+
+| Field | Type | Set By |
+|---|---|---|
+| `tenant_id` | `str` | TenantIsolation |
+| `user_id` | `str \| None` | Gateway |
+| `request_id` | `str` | Gateway |
+| `tool_call` | `ToolCall` | Gateway |
+| `raw_arguments` | `dict` | SchemaValidator |
+| `coerced_arguments` | `dict` | SchemaValidator |
+| `validation_errors` | `list[str]` | SchemaValidator |
+| `selected_tools` | `list[RankedTool]` | SemanticRouter |
+| `routing_context` | `str \| None` | Gateway (caller-provided) |
+| `execution_context` | `ExecutionContext` | ExecutionSandbox |
+| `plugin_decisions` | `list[PluginDecision]` | All plugins |
+| `options` | `dict` | Gateway (caller-provided) |
+
+From `CallResult`:
+
+| Field | Type | Set By |
+|---|---|---|
+| `final_result` | `FunctionResult` | RetryManager |
+| `normalised_result` | `str \| None` | SchemaValidator |
+| `retry_count` | `int` | RetryManager |
+| `escalated` | `bool` | RetryManager |
+| `was_truncated` | `bool` | SchemaValidator |
+
+### 7.4 What This Plugin Writes
+
+AuditLogger does not write to `CallContext` or `CallResult`. Like UsageTracker, it is a pure observer on the pipeline state.
+
+It writes to two external systems:
+1. **AuditWAL** — durable local or external store (before_call)
+2. **OTel Logs** — structured audit log record (after_call)
+
+It appends one `PluginDecision` to confirm emission:
+
+```python
+PluginDecision(
+    plugin_name="AuditLogger",
+    action="EMITTED",
+    detail="WAL updated. OTel log emitted. wal_id=xyz789 trace_id=abc123",
+    timestamp=datetime.utcnow(),
+    latency_ms=3.1
+)
+```
+
+### 7.5 AuditRecord Structure
+
+The complete audit record emitted to OTel Logs:
+
+```python
+AuditRecord(
+    # Identity
+    request_id:         str,
+    tenant_id:          str,
+    user_id:            str | None,
+    
+    # Timing
+    requested_at:       datetime,       # when gateway received the request
+    executed_at:        datetime,       # when tool execution started
+    completed_at:       datetime,       # when pipeline fully completed
+    total_latency_ms:   float,          # end-to-end including all retries
+    tool_latency_ms:    float,          # tool execution only
+    
+    # Tool call
+    function_name:      str,
+    raw_arguments:      dict,           # original LLM arguments — redacted
+    coerced_arguments:  dict,           # after coercion — redacted
+    tool_call_id:       str,            # LLM-assigned call ID
+    
+    # Routing
+    tools_available:    int,            # len(all_tenant_tools)
+    tools_selected:     int,            # len(selected_tools)
+    routing_context:    str | None,     # caller-provided intent string — redacted
+    
+    # Validation
+    validation_errors:  list[str],      # empty if clean
+    coercions_applied:  list[str],      # field-level coercion log
+    
+    # Execution
+    outcome:            str,            # FunctionResult.status
+    http_status_code:   int | None,
+    retry_count:        int,
+    escalated:          bool,
+    was_truncated:      bool,
+    
+    # Result
+    normalised_result:  str | None,     # tool output — redacted
+                                        # None if call was blocked before execution
+    
+    # Pipeline
+    plugin_decisions:   list[PluginDecision],  # full pipeline decision log
+    
+    # Integrity
+    record_hash:        str,            # sha256 of all fields — for tamper detection
+    ferrata_version:    str,            # Ferrata version that produced this record
+    schema_version:     int,            # AuditRecord schema version
+)
+```
+
+### 7.6 RedactionPolicy Interface
+
+```python
+class RedactionPolicy(ABC):
+    @abstractmethod
+    def redact(
+        self,
+        record: AuditRecord
+    ) -> AuditRecord:
+        """
+        Return a new AuditRecord with sensitive fields redacted.
+        Must be a pure function — never mutates the input record.
+        Called synchronously before WAL write and OTel emission.
+        Never throws an exception — if redaction fails,
+        AuditLogger blocks emission and logs the failure.
+        Redaction failure must never result in unredacted data being emitted.
+        """
+        ...
+```
+
+**Critical guarantee:** Redaction always runs before any emission — WAL write and OTel emit. There is no code path in AuditLogger where an unredacted record reaches an external system. This is unconditional.
+
+**Reference implementations:**
+
+```python
+# Default — explicit pass-through
+# Forces developer to make a conscious decision about redaction
+# Logs a startup WARNING if used in production (non-dev) environment
+NoRedactionPolicy()
+
+# Client-configured field name blocklist
+BlocklistRedactionPolicy(
+    fields=["ssn", "credit_card", "password", "api_key"],
+    replacement="[REDACTED]",
+    # applies to: raw_arguments, coerced_arguments, normalised_result
+    # deep search — finds field names at any nesting level in dicts
+)
+
+# Custom — client implements domain-specific rules
+class PHIRedactionPolicy(RedactionPolicy):
+    def redact(self, record: AuditRecord) -> AuditRecord:
+        # HIPAA-specific redaction logic
+        # client owns compliance rules entirely
+        ...
+```
+
+**Startup warning for NoRedactionPolicy:**
+
+```
+WARNING: NoRedactionPolicy configured — all tool arguments and results
+will be written to the audit log unredacted. If your tools handle
+sensitive data (PII, PHI, financial data, credentials), configure
+a RedactionPolicy before deploying to production.
+```
+
+### 7.7 AuditWAL Interface
+
+```python
+class AuditWAL(ABC):
+    @abstractmethod
+    async def write(
+        self,
+        record: AuditRecord    # already redacted
+    ) -> str:
+        """
+        Durably write redacted audit record before tool execution.
+        Return WAL entry ID.
+        Throws an exception on write failure —
+        AuditLogger will BLOCK the tool call if WAL write fails.
+        This is intentional: we cannot execute a tool we cannot audit.
+        """
+        ...
+
+    @abstractmethod
+    async def update(
+        self,
+        wal_id: str,
+        outcome: str,
+        result: FunctionResult,
+        completed_at: datetime
+    ) -> None:
+        """
+        Update WAL entry with execution outcome after tool completes.
+        Fire and forget — failure logged but not fatal.
+        WAL entry remains unshipped if update fails — will be replayed.
+        """
+        ...
+
+    @abstractmethod
+    async def mark_shipped(self, wal_id: str) -> None:
+        """
+        Mark WAL entry as successfully emitted to OTel.
+        Fire and forget — failure logged but not fatal.
+        """
+        ...
+
+    @abstractmethod
+    async def get_unshipped(self) -> list[tuple[str, AuditRecord]]:
+        """
+        Return all unshipped WAL entries.
+        Called at gateway startup for crash recovery replay.
+        """
+        ...
+```
+
+**Reference implementations:**
+
+**Two deployment profiles:**
+
+**Profile 1 — Persistent server (ECS, Kubernetes, VM, bare metal):**
+Local filesystem persists between requests. WAL survives process crash.
+
+| Implementation | Suitable For | Notes |
+|---|---|---|
+| `SQLiteAuditWAL` | Single-instance server | Default. Local SQLite file. Zero infrastructure. |
+| `FileAuditWAL` | Single-instance server | Append-only file. Simplest possible option. |
+| `PostgresAuditWAL` | Multi-instance server | Shared DB. All instances write to same WAL. |
+
+**Profile 2 — Serverless (Lambda, Cloud Run, Azure Functions):**
+Local filesystem (`/tmp`) is ephemeral — lost between cold starts. `SQLiteAuditWAL`
+and `FileAuditWAL` are **not viable**. Choose one of:
+
+| Option | Implementation | Tradeoff |
+|---|---|---|
+| (A) External WAL | `DynamoDBWAL` or `PostgresAuditWAL` | +5-20ms per call. Full compliance grade. Recommended for regulated industries. |
+| (B) Sync OTel emit | Configure `NoWAL` + synchronous OTel | No extra infra. Durability depends on OTel collector availability. |
+| (C) Best-effort | `NoWAL` | No durability. Startup WARNING. Not for regulated industries. |
+
+**`NoWAL` startup warning:**
+```
+WARNING: NoWAL configured — audit records have no crash durability.
+Acceptable for development only. For production:
+  Persistent server: use SQLiteAuditWAL or PostgresAuditWAL
+  Serverless:        use DynamoDBWAL or PostgresAuditWAL
+```
+
+### 7.8 Record Integrity
+
+Each `AuditRecord` carries a `record_hash` — a SHA-256 hash of all record fields computed after redaction, before WAL write:
+
+```python
+record_hash = sha256(
+    json.dumps({
+        field: value
+        for field, value in redacted_record.__dict__.items()
+        if field != "record_hash"   # exclude hash field itself
+    }, sort_keys=True, default=str)
+).hexdigest()
+```
+
+`sort_keys=True` ensures deterministic serialisation. `default=str` handles datetime and enum serialisation consistently.
+
+**What record_hash enables:**
+- Tamper detection — any modification to a WAL entry or emitted record changes the hash
+- Replay verification — hash computed from WAL entry matches hash in OTel log
+- Audit trail integrity checks — compliance tools can verify no records were modified after emission
+
+**What record_hash does NOT provide:**
+- Cryptographic chain — records are independently hashed, not chained. A deleted record leaves no evidence of deletion. For chain-of-custody requirements, clients should use an append-only audit store as the OTel backend.
+
+### 7.9 Execution Flow — before_call
+
+```
+1. Assemble partial AuditRecord from CallContext:
+   → all identity, timing, tool call, routing, validation fields
+   → outcome fields left empty — tool has not executed yet
+   → normalised_result = None
+
+2. Apply RedactionPolicy:
+   → redacted_record = policy.redact(partial_record)
+   → if redact() throws exception:
+       → BLOCK call — log redaction failure
+       → never emit unredacted record
+       → return structured error to caller
+
+3. Compute record_hash on redacted partial record
+
+4. Write to WAL:
+   → wal_id = await wal.write(redacted_record)
+   → if write throws exception:
+       → BLOCK call — we cannot audit this execution
+       → return structured error to caller
+       → log WAL failure with full context
+
+5. Store wal_id in CallContext for after_call
+6. Return CallContext — tool execution proceeds
+```
+
+### 7.10 Execution Flow — after_call
+
+```
+1. Update partial AuditRecord with execution outcome:
+   → outcome, http_status_code, retry_count, escalated
+   → normalised_result (redacted)
+   → completed_at, total_latency_ms, tool_latency_ms
+   → plugin_decisions (now complete — all plugins have run)
+
+2. Re-apply RedactionPolicy to complete record:
+   → normalised_result may contain sensitive data from tool response
+   → redaction must run again on the complete record
+
+3. Recompute record_hash on complete redacted record
+
+4. Update WAL entry:
+   → await wal.update(wal_id, outcome, result, completed_at)
+   → fire and forget — failure logged, not fatal
+
+5. Emit to OTel Logs:
+   → emit complete redacted AuditRecord as structured OTel log
+   → if emission fails: log warning — WAL entry remains unshipped for replay
+   → if emission succeeds: mark WAL entry shipped
+
+6. Append PluginDecision
+7. Return CallResult unchanged
+```
+
+### 7.10 Crash Recovery on Startup
+
+```
+Gateway startup sequence:
+    1. Initialise all plugins
+    2. Check WAL for unshipped entries:
+       → unshipped = await wal.get_unshipped()
+    3. For each unshipped entry:
+       → attempt OTel emit
+       → if succeeds: mark_shipped()
+       → if fails: log warning, leave unshipped for next startup
+    4. Log summary:
+       → "Replayed N unshipped audit records from WAL"
+    5. Set gateway.is_ready = True
+```
+
+**Startup sequencing:** Callers must `await gateway.startup()` before serving requests.
+`gateway.is_ready` returns `False` during startup and `True` after completion.
+
+- **HTTP servers:** Expose `/health/ready` — return 503 while `is_ready=False`, 200 when ready.
+  Integrate with Kubernetes readiness probe or load balancer health check to prevent
+  traffic reaching the instance until startup completes.
+- **Lambda:** Init phase runs to completion before any handler invocation — WAL replay
+  happens in init, no special handling needed.
+- **Multi-instance:** Each instance has its own readiness probe. A restarting instance
+  is automatically removed from load balancer rotation until ready.
+
+**On audit record ordering:** OTel audit records carry `requested_at` (original execution
+timestamp), not ingestion time. Auditors query by `requested_at` — out-of-order ingestion
+during replay does not affect audit correctness. The sequencing concern is operational
+hygiene, not a correctness requirement.
+
+### 7.11 Configuration
+
+```python
+AuditLogger(
+    wal=SQLiteAuditWAL(path="./ferrata_audit.wal"),  # default
+    redaction_policy=NoRedactionPolicy(),              # default — with warning
+    emit_raw_arguments=True,    # False to skip raw_arguments from audit record
+                                # for deployments where coerced_arguments suffices
+    emit_result=True,           # False to skip normalised_result from audit record
+                                # for deployments with strict data minimisation
+    log_level="INFO",           # OTel log level for audit records
+)
+```
+
+### 7.12 OTel Log Emission
+
+AuditLogger emits one structured OTel log record per completed call:
+
+```python
+otel_log = {
+    "severity": "INFO",                      # always INFO — audit is not an error signal
+    "body": json.dumps(redacted_audit_record),
+    "attributes": {
+        "ferrata.record_type": "audit",
+        "ferrata.tenant_id": record.tenant_id,
+        "ferrata.function_name": record.function_name,
+        "ferrata.outcome": record.outcome,
+        "ferrata.request_id": record.request_id,
+        "ferrata.schema_version": record.schema_version,
+    },
+    "trace_id": current_otel_trace_id,       # links to UsageTracker span
+    "span_id": current_otel_span_id,
+}
+```
+
+Attributes are top-level for easy filtering in OTel backends (Datadog, Grafana, etc.). Full record is in `body` as JSON. `trace_id` and `span_id` link the audit record to the operational trace from UsageTracker — one query to get both the audit record and the performance trace for the same request.
+
+### 7.13 Error States
+
+| Condition | Behaviour |
+|---|---|
+| `RedactionPolicy.redact()` throws exception | BLOCK call. Log failure. Never emit unredacted record. Return structured error to caller. |
+| `AuditWAL.write()` throws exception | BLOCK call. Log failure. Tool does not execute. Return structured error to caller. |
+| `AuditWAL.update()` throws exception | Non-fatal. Log warning. WAL entry remains incomplete — partial record retained for replay. |
+| `AuditWAL.mark_shipped()` throws exception | Non-fatal. Log warning. Entry will be replayed on next startup — duplicate emission possible. |
+| OTel log emission fails | Non-fatal. Log warning. WAL entry remains unshipped for replay on next startup. |
+| Duplicate WAL replay emission | Acceptable. OTel backends should be idempotent on `request_id`. Document this expectation. |
+
+**The one hard rule:** Redaction failure and WAL write failure are the only two conditions that block a tool call in AuditLogger. Everything else is non-fatal. The call must not fail because telemetry emission failed — but it must fail if we cannot guarantee the audit record is durable and redacted.
+
+### 7.14 What AuditLogger Does NOT Do
+
+- **Does not compute alert_level or enforce budgets.** UsageTracker owns that.
+- **Does not emit metrics or traces.** UsageTracker owns that.
+- **Does not decide what is sensitive.** RedactionPolicy (client-owned) decides that.
+- **Does not store audit records long-term.** OTel backend and WAL own storage.
+- **Does not provide search or query over audit records.** OTel backend owns that.
+- **Does not chain records cryptographically.** record_hash is per-record integrity only.
+- **Does not authenticate the audit record.** Tamper detection is hash-based, not signature-based. For cryptographic signing requirements, clients should implement a custom AuditWAL that signs records before writing.
+
+### 7.15 Data Shapes Introduced
+
+New shapes introduced by AuditLogger for Document 1:
+
+```python
+AuditRecord(
+    # all fields from Section 7.5
+    # schema_version: int — for forward compatibility as AuditRecord evolves
+)
+
+# New enums / error types:
+AuditError  # enum: REDACTION_FAILED, WAL_WRITE_FAILED
+
+# No new CallContext or CallResult fields —
+# AuditLogger is a pure observer
+# wal_id stored transiently in CallContext during pipeline execution
+# but not a permanent field — implementation detail of AuditLogger only
+```
+
+---
+
+*AuditLogger spec complete.*
+
+---
+
+## Appendix: Data Shapes Required for Document 1
+
+The following shapes were introduced across all seven plugin specs and must be formally defined in the Core Data Models spec (Document 1). Listed in dependency order.
+
+### A.1 Introduced by TenantIsolation
+```python
+ToolDefinition, IsolationError, PluginDecision, CallContext (base)
+```
+
+### A.2 Introduced by SemanticRouter
+```python
+RankedTool, EmbeddingSnapshot, VectorSearchResult, RouterError
+CallContext additions: selected_tools, routing_context
+```
+
+### A.3 Introduced by SchemaValidator
+```python
+ValidationError
+CallContext additions: raw_arguments, coerced_arguments, validation_errors
+CallResult additions: normalised_result, was_truncated
+```
+
+### A.4 Introduced by ExecutionSandbox
+```python
+ExecutionContext, PermissionResult, PolicyResult, PolicyContext,
+SanitizationResult, SandboxError
+CallContext additions: execution_context
+FunctionResult status values: TIMEOUT_FERRATA, TIMEOUT_DOWNSTREAM, CONNECTION_ERROR
+```
+
+### A.5 Introduced by RetryManager
+```python
+FunctionResult, FunctionResultStatus, RetryDecision, EscalationContext
+CallResult additions: final_result, retry_count, escalated
+```
+
+### A.6 Introduced by UsageTracker
+```python
+BudgetStatus, AlertLevel
+```
+
+### A.7 Introduced by AuditLogger
+```python
+AuditRecord, AuditError
+```
+
+### A.8 Gateway-level shapes (not owned by any single plugin)
+```python
+ToolCall, CallResult (base), TenantIdentity, RequestOptions
+```
+
+---
+
+*Plugin Technical Specification complete. All seven plugins specified.*
+*Document 1 (Core Data Models) and Document 3 (Infrastructure & Integration) to follow.*
+
+---
+
+## Revision Log — Flags Raised During Review
+
+All flags below were raised during the plugin spec review session and must be incorporated
+into the plugin spec (this document), the PRD, and Document 1 as indicated.
+Flags are listed in the order they were raised.
+
+---
+
+### TS-R1 — Replace "raises" with explicit exception language
+**Scope:** Entire plugin spec
+**Action:** Replace all uses of "raises" / "never raises" with "throws an exception" /
+"never throws an exception." Where the distinction matters, be explicit:
+"throws a Python exception" vs "returns an error value."
+Keeps the spec readable to non-Python developers (JavaScript, Go, Java backgrounds).
+
+---
+
+### TS-R2 — Add file-based TenantToolRepository
+**Scope:** TenantIsolation Section 1.5.2, PRD Section 3.1
+**Action:** Add `FileTenantToolRepository` as a reference implementation alongside
+`SQLiteTenantToolRepository` and `InMemoryTenantToolRepository`. Accepts a YAML or JSON
+file path. Watches file for changes and reloads without restart — consistent with the
+config file tool registration tier. Supports wildcard `"*"` to grant a tenant access to
+all tools. Update tenant mapping tiers to align with tool registration tiers.
+
+Example config:
+```yaml
+tenants:
+  biz_unit_a:
+    tools: [get_contract, get_compliance_status]
+  internal_ops:
+    tools: ["*"]
+```
+
+---
+
+### TS-R3 — routing_context as current intent override
+**Scope:** SemanticRouter Sections 2.3, 2.6, 2.7, CallContext in Document 1
+**Action:** Add optional `routing_context: str | None` field to request and CallContext.
+SemanticRouter embeds `routing_context` if present, falls back to `message` if not.
+`routing_context` is a short intent statement (recommended: 1-2 sentences, ~200 chars max)
+expressing what the user wants right now — not a conversation summary.
+
+`message` remains required on every request — for audit log and LLM conversation.
+`routing_context` exists purely for routing. Each field has one job.
+
+Documentation must include:
+- Good example: short, intent-focused ("get compliance status for contract CT-1234")
+- Bad example: long conversation summary (degrades embedding quality)
+- Advanced pattern: LLM-distilled intent as an optional caller-implemented approach
+
+---
+
+### TS-R4 — Add optional top_p to SemanticRouter
+**Scope:** SemanticRouter Sections 2.6, 2.7
+**Action:** Add `top_p: float | None = None` config param. If set: normalise similarity
+scores to sum to 1.0, select smallest set of tools whose cumulative score exceeds top_p,
+then apply max_tools cap as hard ceiling. If not set: straight top-K by score (existing
+behaviour). `always_include_top` safety net applies in both modes.
+
+Document: top_p gives adaptive selection — fewer tools when routing is confident, more
+when uncertain. max_tools remains the hard ceiling for context window budget control.
+
+---
+
+### TS-R5 — Add Upstash explanation wherever it appears
+**Scope:** SemanticRouter Section 2.5, AppendixA, Document 3
+**Action:** Add contextual explanation wherever Upstash appears:
+"HTTP-based Redis — no persistent TCP connection required. Recommended for serverless
+deployments where connection pooling is impractical. Standard Redis preferred for
+persistent server deployments due to lower latency."
+Upstash is a variant of Redis accessed over HTTP, not a separate technology.
+
+---
+
+### TS-R6 — Clarify cold start hash mismatch behaviour
+**Scope:** SemanticRouter Section 2.11
+**Action:** On hash mismatch: fetch pre-computed embeddings from DB (never re-embed).
+Load into memory. Asynchronously upload fresh snapshot to object storage and update
+version hash in shared cache.
+
+Add explicit note: embedding API is never called at cold start or query time — only at
+tool registration time. Lambda instances never compute embeddings. Re-embedding on
+mismatch would cause all cold-starting instances to simultaneously call the embedding
+API during peak traffic — a serious production bug.
+
+---
+
+### TS-R7 — ferrata embed CLI command
+**Scope:** Document 3, PRD Section 3.1 (registration tiers)
+**Action:** Add `ferrata embed` CLI command for explicit embedding control:
+- `--force` — re-embed all tools regardless of per-tool hash
+- `--check` — validate all embeddings current, exit non-zero if not (for CI/CD)
+- `--snapshot` — force snapshot upload after embedding (for pre-deployment warm-up)
+
+Config file tier automatically computes embeddings on file load and reload — consistent
+with code-first tier. File watcher detects changes, Ferrata checks per-tool hash,
+computes missing or stale embeddings, stores in DB and cache, updates snapshot.
+
+CI/CD pattern:
+```bash
+ferrata embed --config ferrata_tools.yaml --check
+ferrata embed --config ferrata_tools.yaml --snapshot
+```
+
+---
+
+### TS-R8 — Per-tool embedding hash instead of whole-file hash
+**Scope:** SemanticRouter Section 2.11, PRD Section 1.3.3 (tool versioning)
+**Action:** Each tool record stores a hash computed from fields that affect semantic
+meaning: name, description, tags. Hash excludes administrative fields (owner, timeout,
+schedule, rate limit). On file load/reload, Ferrata compares per-tool hash — only
+re-embeds tools whose hash changed.
+
+Reuses existing tool record checksum field (PRD-R28) for dual purpose: tamper detection
+AND embedding staleness. Snapshot version hash becomes composite of all per-tool hashes
+— sorted deterministically:
+
+```python
+snapshot_version_hash = sha256(
+    sorted([f"{tool_id}:{tool_hash}" for tool_id, tool_hash in all_tool_hashes.items()])
+)
+```
+
+`ferrata embed --force` ignores all per-tool hashes — useful when switching embedding
+models where all vectors need recomputation.
+
+---
+
+### TS-R9 — EmbeddingBackend belongs at gateway level
+**Scope:** SemanticRouter Sections 2.5.1, 2.6, Document 1 gateway config
+**Action:** EmbeddingBackend configured once at gateway level — shared by Tool Registry
+(embed tool descriptions at registration time) and SemanticRouter (embed user message
+at query time).
+
+Two distinct operations:
+- **Write path** (Tool Registry): embed tool descriptions at registration. Rare.
+- **Read path** (SemanticRouter): embed user message at query time. Every request.
+
+SemanticRouter never calls embedding API for tool descriptions — only for user message.
+Tool Registry owns the write path. Model mismatch check at gateway startup against the
+single configured EmbeddingBackend.
+
+---
+
+### TS-R10 — TypeValidator registration and resolution
+**Scope:** SchemaValidator Sections 3.6.1, 3.8
+**Action:** Validators registered as named pairs: `(name, TypeValidator)`. Built-in
+validators have reserved names: `iso8601_date`, `unix_timestamp`, `us_date`, `eu_date`,
+`boolean`, `null_rejection`.
+
+Three-level resolution:
+1. `x-ferrata-validator` name lookup — explicit, highest priority.
+   `ConfigurationError` at gateway startup if name not found (not at request time).
+2. `can_handle()` automatic matching — first match wins.
+3. Built-in type coercion — lowest priority fallback.
+
+---
+
+### TS-R11 — AmbiguousTypeValidatorException at startup
+**Scope:** SchemaValidator Sections 3.6.1, 3.8
+**Action:** Replace "log warning if multiple validators match" with
+`AmbiguousTypeValidatorException` thrown at gateway startup. Exception names the field,
+the tool, and all matching validators, and instructs the developer to resolve via
+`x-ferrata-validator` declaration.
+
+Resolution: Level 1 (explicit name) always bypasses `can_handle()` entirely —
+ambiguity only possible at Level 2. Once `x-ferrata-validator` is declared for a field,
+that field is closed to automatic matching.
+
+---
+
+### TS-R12 — Move InputSanitizer to SchemaValidator
+**Scope:** SchemaValidator Sections 3.6, 3.7, 3.8. ExecutionSandbox Section 4.5
+**Action:** `InputSanitizer` interface moved from ExecutionSandbox to SchemaValidator.
+Runs as final step of `SchemaValidator.before_call` after type validation and coercion.
+Sanitization failures use same structured error format as validation failures —
+LLM-friendly, self-correctable.
+
+ExecutionSandbox retains payload size limit and null rejection as defence-in-depth
+checks only — not pluggable, not configurable beyond size threshold.
+
+Rationale: Both type validation and sanitization are stateless argument inspection
+operations. Keeping both in SchemaValidator gives argument quality one clear owner.
+ExecutionSandbox owns execution governance — permissions, rate limits, timeouts.
+
+---
+
+### TS-R13 — Three-level input size limit resolution (revised: None propagates)
+**Scope:** SchemaValidator Sections 3.7, 3.8, Document 1 ToolDefinition shape
+**Action:** Size limits resolved at three levels:
+1. Per-field: JSON Schema `maxLength` for strings, `x-ferrata-max-kb` for KB limit
+2. Per-tool: `max_input_size_kb` in tool registry metadata / decorator
+3. Gateway default: `SchemaValidator(max_input_size_kb=64)`
+
+Priority: per-field ?? per-tool ?? gateway default ?? `None`
+
+If `None` at all levels: no size validation. If gateway default is `None`: log startup
+WARNING that size validation is opt-in only. Two checks: total payload against effective
+tool limit, per-field against field-level limits.
+
+---
+
+### TS-R14 — None propagates through timeout resolution
+**Scope:** ExecutionSandbox Section 4.8, configuration table, Document 1
+**Action:** Gateway `default_timeout` defaults to 30s but can be set to `None` to
+disable global timeout enforcement.
+
+Resolution: per-request `options.timeout` ?? per-tool `timeout_override` ??
+gateway `default_timeout` ?? `None`
+
+If `None` at all levels: no `asyncio.wait_for()` wrapper — tool runs to natural
+completion. If gateway `default_timeout` is `None`: log startup WARNING.
+
+Consistent with TS-R13 behaviour for `max_input_size_kb`. The three-level resolution
+with `None` propagation is a framework-wide convention — document explicitly in
+Document 1.
+
+---
+
+### TS-R15 — Exponential backoff in RetryConfig
+**Scope:** RetryManager Sections 5.5.1, 5.8
+**Action:** Replace flat `delay_seconds` on `RetryDecision` with value computed from
+`RetryConfig`. `StandardRetryPolicy` accepts `RetryConfig` per failure type:
+
+```python
+RetryConfig(
+    max_attempts: int,
+    base_delay: float = 0.0,
+    backoff_factor: float = 1.0,   # 1.0=flat, 2.0=exponential doubling
+    max_delay: float | None = None,
+    jitter: bool = True,           # ±10% randomness — prevents thundering herd
+    respect_retry_after: bool = False
+)
+```
+
+`ModelCorrectionOnlyPolicy` keeps `delay_seconds=0.0` — model self-correction does not
+need backoff. Jitter enabled by default in `StandardRetryPolicy`.
+
+---
+
+### TS-R16 — Document retry_after normalisation responsibility
+**Scope:** RetryManager Section 5.8, Document 1 FunctionResult shape
+**Action:** `FunctionResult.retry_after` is always in seconds (integer). Tool authors
+are responsible for normalising from whatever format their downstream API uses
+(milliseconds, Unix timestamp, header vs body) before populating `FunctionResult`.
+
+Add to tool author guide: "If your tool wraps a rate-limited API, populate
+`FunctionResult.retry_after` in seconds to enable intelligent retry backoff."
+
+---
+
+### TS-R17 — Add Terminology section to plugin spec
+**Scope:** Plugin spec — new section before Plugin 1
+**Action:** Add "Terminology" section defining Ferrata-specific terms for a developer
+reading the spec for the first time:
+
+- **Escalation** — deliberate handoff when RetryManager gives up on a tool call
+- **Pipeline** — ordered sequence of plugins executed for every gateway call
+- **Hook** — before_call / after_call method pair on every plugin
+- **CallContext** — shared mutable state passed through the pipeline
+- **FunctionResult** — classified outcome of a single tool execution attempt
+- **PluginDecision** — structured record appended by each plugin explaining its action
+- **Passthrough** — hook that returns its input unchanged; no-op
+- **Hard Rule** — failure type where RetryPolicy is never consulted
+- **AtomicCounter** — thread-safe and process-safe counter interface for rate limiting
+- **WAL** — Write-Ahead Log; durable store written before tool execution for crash recovery
+
+Each definition: one sentence of what it is, one sentence of when it applies.
+
+---
+
+### TS-R18 — Write-ahead log with deployment profile split (revised)
+**Scope:** AuditLogger Sections 7.7, 7.9, 7.10, Document 3 deployment guidance
+**Action:** Two audit durability profiles:
+
+**Persistent server:** `SQLiteAuditWAL` or `FileAuditWAL` — local filesystem WAL,
+zero infrastructure, full crash durability.
+
+**Serverless (Lambda):** Local WAL not viable — filesystem ephemeral between invocations.
+Options:
+- (A) External WAL backend: `DynamoDBWAL` or `PostgresAuditWAL` — adds 5-20ms per call
+- (B) Synchronous OTel emit with no batching — durability delegated to OTel collector
+- (C) `NoWAL` — best-effort, triggers loud startup WARNING, not for regulated industries
+
+Add `DynamoDBWAL` as reference implementation for AWS serverless deployments.
+
+---
+
+### TS-R19 — Clarify WAL replay sequencing
+**Scope:** AuditLogger Section 7.10, Document 3 deployment guidance
+**Action:** Replace "gateway does not open for requests" with precise language:
+
+- Ferrata exposes `gateway.startup()` async method — callers must await before serving
+- `gateway.is_ready` property returns `False` during WAL replay
+- For HTTP servers: expose `/health/ready` — 503 during startup, 200 when ready
+- Kubernetes: integrate with readiness probe — load balancer routes away automatically
+- Lambda: init phase naturally prevents concurrent requests — no special handling needed
+- Multi-instance: per-instance readiness probe — restarting instances removed from
+  rotation automatically
+
+Interleaving is a timestamp ordering concern not an emission ordering concern — OTel
+audit records carry original `requested_at` timestamp, not ingestion time. Auditors
+query by `requested_at`. Out-of-order ingestion does not affect audit correctness.
+
+---
+
+*End of revision log. 19 flags total. All to be incorporated before v0.2 of this document.*
