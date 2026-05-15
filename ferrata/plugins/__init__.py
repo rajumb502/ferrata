@@ -22,6 +22,7 @@ from ferrata.plugins.interfaces import (
 )
 
 from ferrata.plugins.tenant_isolation import TenantIsolation, IsolationRejected
+from ferrata.plugins.embedders import LocalEmbedder
 
 __all__ = [
     # Interfaces
@@ -44,4 +45,6 @@ __all__ = [
     # Plugins
     "IsolationRejected",
     "TenantIsolation",
+    # Embedders
+    "LocalEmbedder",
 ]

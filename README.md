@@ -1,6 +1,6 @@
 # Ferrata
 
-A production-grade framework for governing LLM tool calls.
+A production-grade tool gateway for LLM applications.
 
 Ferrata sits between your LLM and your tools. It handles the things that matter in production — tenant isolation, semantic tool selection, argument validation, permissions, rate limiting, retries, budget enforcement, and compliance-grade audit logging — so your tool functions stay plain async Python and know nothing about governance.
 
@@ -31,19 +31,28 @@ Result returned to LLM
 
 ## Quick start
 
-No external dependencies. Everything runs in-process.
+The core framework has no external dependencies. For semantic tool selection
+(recommended), install sentence-transformers:
+
+```bash
+pip install sentence-transformers
+```
 
 ```python
 from ferrata.gateway import ToolGateway
 from ferrata.plugins.defaults import InMemoryTenantToolRepository
+from ferrata.plugins.embedders import LocalEmbedder
 
 repo = InMemoryTenantToolRepository()
 repo.register_tool(my_tool, tenant_ids=["my_tenant"])
 
-gateway = ToolGateway(repository=repo)
+gateway = ToolGateway(
+    repository=repo,
+    embedding_backend=LocalEmbedder(),  # downloads ~90MB on first use, cached after
+)
 await gateway.startup()
 
-# Get tools for the LLM
+# Get tools for the LLM — semantically ranked for this message
 tools = await gateway.get_tools(tenant_id="my_tenant", message="user's message")
 
 # Execute a tool call from the LLM
@@ -54,6 +63,9 @@ result = await gateway.execute(
     tool_fn=my_tool_function,
 )
 ```
+
+Without `embedding_backend`, the gateway still works but returns all tenant tools
+unranked — useful for testing, not recommended for production.
 
 ## Running the tests
 
@@ -123,8 +135,10 @@ ferrata/
 ## Credits
 
 Ferrata was inspired by:
-> *[OpenAI Function Calling Works Great, Until You Have 340 Tools, 12 Tenants, and Real Production Traffic](https://medium.com/@teja.kusireddy23/openai-function-calling-works-great-until-you-have-340-tools-12-tenants-real-production-traffic-fe02da116e39)*
+
+> *OpenAI Function Calling Works Great, Until You Have 340 Tools, 12 Tenants, and Real Production Traffic*
 > by Teja Kusireddy
+> [https://medium.com/@teja.kusireddy23/openai-function-calling-works-great-until-you-have-340-tools-12-tenants-real-production-traffic-fe02da116e39](https://medium.com/@teja.kusireddy23/openai-function-calling-works-great-until-you-have-340-tools-12-tenants-real-production-traffic-fe02da116e39)
 
 ## License
 
